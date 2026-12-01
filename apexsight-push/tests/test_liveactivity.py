@@ -156,18 +156,21 @@ with TestClient(m.app) as c:
     liveactivity.on_review_final("doorbell", "visit1", now=now + 620)
     check("final of the only open review sets the end", db.la_activity_for(DEV, V)["ending_at"] == now + 620 + liveactivity.GRACE)
     check("not ended inside the grace", asyncio.run(liveactivity.sweep_once(now=now + 625)) == 0 and not sent)
-    liveactivity.on_presence("Backyard_Wide", "visit2", ["person"], now=now + 628)
-    check("seen on ANY camera within the grace: the end is called off", db.la_activity_for(DEV, V)["ending_at"] is None
+    liveactivity.on_presence("Backyard_Wide", "kids", ["person"], now=now + 627)
+    check("someone on a camera the visit never touched doesn't hold it up",
+          db.la_activity_for(DEV, V)["ending_at"] is not None and "kids" not in db.la_activity_for(DEV, V)["open_reviews"])
+    liveactivity.on_presence("doorbell", "visit2", ["person"], now=now + 628)
+    check("back on the visit's camera within the grace: the end is called off", db.la_activity_for(DEV, V)["ending_at"] is None
           and asyncio.run(liveactivity.sweep_once(now=now + 700)) == 0)
     liveactivity.on_presence("doorbell", "carvisit", ["car"], now=now + 701)
     check("a stranger's car doesn't count as someone there", "carvisit" not in db.la_activity_for(DEV, V)["open_reviews"])
-    liveactivity.on_presence("Front_Driveway", "jeep", ["car"], now=now + 702, who="Taylor's Jeep")
+    liveactivity.on_presence("doorbell", "jeep", ["car"], now=now + 702, who="Taylor's Jeep")
     check("a known car does, and names the visit", "jeep" in db.la_activity_for(DEV, V)["open_reviews"]
           and json.loads(db.la_activity_for(DEV, V)["state"]).get("who") == "Taylor's Jeep")
     liveactivity.on_review_final("doorbell", "visit1", now=now + 705)
-    liveactivity.on_review_final("Front_Driveway", "jeep", now=now + 706)
+    liveactivity.on_review_final("doorbell", "jeep", now=now + 706)
     check("one of two visits over: still up", db.la_activity_for(DEV, V)["ending_at"] is None)
-    liveactivity.on_review_final("Backyard_Wide", "visit2", now=now + 710, summary="Taylor carried groceries inside.")
+    liveactivity.on_review_final("doorbell", "visit2", now=now + 710, summary="Taylor carried groceries inside.")
     sent.clear()
     closed = asyncio.run(liveactivity.sweep_once(now=now + 710 + liveactivity.GRACE))
     st = sent[0][1]["aps"]["content-state"] if sent else {}
@@ -253,6 +256,7 @@ with TestClient(m.app) as c:
     async def fake_on_alert(*args, who=None, zones=None):
         called.append(args + (who,) + (zones,))
 
+    real_on_alert = liveactivity.on_person_alert
     liveactivity.on_person_alert = fake_on_alert
     m.liveactivity.on_person_alert = fake_on_alert
 
@@ -272,9 +276,32 @@ with TestClient(m.app) as c:
     c.post("/v1/notify", json={**base, "review_id": "r12", "labels": ["car"], "sub_labels": ["Taylors_Jeep"]})
     check("notify passes the name along", len(called) == 1 and called[0][-2] == "Taylor's Jeep")
 
+    # --- notify end to end: a name learned on a later review of the same camera updates the card
+    liveactivity.on_person_alert = real_on_alert
+    m.liveactivity.on_person_alert = real_on_alert
+    c.post("/v1/liveactivity/register", json={"pairing_code": CODE, "device_token": DEV, "start_token": START})
+    db.delete_la_activity(DEV, V)
+    sent.clear()
+    c.post("/v1/notify", json={**base, "review_id": "n1"})
+    import time as _tt
+    for _ in range(50):
+        if sent: break
+        _tt.sleep(0.02)
+    report(ACT)
+    sent.clear()
+    c.post("/v1/notify", json={**base, "review_id": "n2", "sub_labels": ["Grandma"]})
+    for _ in range(50):
+        if sent: break
+        _tt.sleep(0.02)
+    check("through /v1/notify: the name reaches the phone", len(sent) == 1 and sent[0][0] == ACT
+          and sent[0][1]["aps"]["content-state"].get("who") == "Grandma")
+    liveactivity.on_person_alert = fake_on_alert
+    m.liveactivity.on_person_alert = fake_on_alert
+
     # --- notify: finals end it even when the push itself goes nowhere (disarmed)
     r = c.post("/v1/liveactivity/register", json={"pairing_code": CODE, "device_token": DEV, "start_token": START})
-    db.touch_la_activity(DEV, V, "production", int(_t.time()), "{}", "r20")
+    db.delete_la_activity(DEV, V)      # a fresh visit (the name test above left one open)
+    db.touch_la_activity(DEV, V, "production", int(_t.time()), '{"cameras": ["doorbell"]}', "r20")
     db.set_config(f"gate:{m._canonical_code(CODE)}", '{"disarmed": true}')
     c.post("/v1/notify", json={**base, "review_id": "r21"})
     check("a person alert counts as presence even while disarmed",

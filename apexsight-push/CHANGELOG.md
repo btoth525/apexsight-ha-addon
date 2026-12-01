@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.38.1
+
+- **A name learned mid-visit reaches the card.** Changes are compared with what the phone is showing,
+  not with what was stored (the presence hook stores a name first), and a name that arrives on a push
+  dedup kept off the phones is sent to the card on its own.
+- **A visit is held up only by its own cameras.** Someone on a camera the visit never touched (kids in
+  the backyard during a doorbell visit, or a camera that phone mutes) no longer keeps the card up; a
+  delivered alert on a new camera still extends the visit as before.
+
 ## 1.38.0
 
 - **One Live Activity per visit.** The card follows whoever it is around the house instead of one

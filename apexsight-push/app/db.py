@@ -526,12 +526,17 @@ def _merge_state(raw: Optional[str], **changes) -> str:
 
 
 def la_present(camera: str, review_id: str, when: int, who: Optional[str] = None) -> int:
-    """Someone is there (an alert on `camera`, even one dedup kept off the phones): every visit
-    activity (and a 1.37.0 activity for that camera) stays up and counts this review as open; a
-    name learned now is kept for the card. Returns rows touched."""
+    """Someone is there (an alert on `camera`, even one dedup kept off the phones): every visit that
+    has been on this camera (and a 1.37.0 activity for it) stays up and counts this review as open;
+    a name learned now is kept for the card. Returns rows touched."""
     with _conn() as c:
         rows = c.execute("SELECT device_token, camera, open_reviews, state FROM la_activities "
                          "WHERE camera=? OR camera=?", (camera, LA_VISIT)).fetchall()
+        # A visit counts presence only from cameras it has already been on: kids in the backyard for
+        # an hour must not hold up a doorbell visit's card (or a card on a phone that mutes the
+        # backyard). A delivered alert on a new camera extends the visit through its own path.
+        rows = [r for r in rows if r["camera"] != LA_VISIT
+                or camera in (json.loads(r["state"] or "{}").get("cameras") or [])]
         for row in rows:
             c.execute("UPDATE la_activities SET open_reviews=?, ending_at=NULL, last_alert=MAX(last_alert, ?), "
                       "state=? WHERE device_token=? AND camera=?",
@@ -574,6 +579,17 @@ def la_activity_reported(device_token: str, camera: str) -> Optional[sqlite3.Row
                           (device_token, camera)).fetchone()
                 or c.execute("SELECT * FROM la_activities WHERE device_token=? AND camera=?",
                              (device_token, LA_VISIT)).fetchone())
+
+
+def la_visits_with_tokens() -> list[sqlite3.Row]:
+    with _conn() as c:
+        return c.execute("SELECT * FROM la_activities WHERE camera=? AND activity_token IS NOT NULL",
+                         (LA_VISIT,)).fetchall()
+
+
+def la_set_state(device_token: str, camera: str, state: str) -> None:
+    with _conn() as c:
+        c.execute("UPDATE la_activities SET state=? WHERE device_token=? AND camera=?", (state, device_token, camera))
 
 
 def la_due_activities(now: int, oldest_alert: int) -> list[sqlite3.Row]:

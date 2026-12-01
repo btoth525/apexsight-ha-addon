@@ -1426,6 +1426,8 @@ async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
                                          summary=body.ai_title or body.ai_summary)
         else:
             liveactivity.on_presence(body.camera, body.review_id, body.labels, who=la_who)
+            if la_who:
+                _keep(asyncio.create_task(liveactivity.push_names()))
 
     # Household HARD gate — Disarm / global Snooze-all. Set in REAL TIME from six contexts (the app,
     # a widget, Siri, the watch, CarPlay, a Focus) via /v1/gate, so it stays the household source of

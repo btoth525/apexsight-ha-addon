@@ -39,7 +39,7 @@ ATTRIBUTES_TYPE = "ApexAlertAttributes"
 VISIT = db.LA_VISIT
 _GONE = ("410", "BadDeviceToken", "Unregistered", "BadEnvironmentKeyInToken", "ExpiredToken")
 # Content-state keys the relay keeps for itself; never sent to the phone.
-_PRIVATE = ("_pushed",)
+_PRIVATE = ("_pushed", "_shown")
 
 # Frigate's delivery-company sub labels (cars), as a person would say them.
 _COMPANIES = {"amazon": "Amazon", "ups": "UPS", "fedex": "FedEx", "usps": "USPS", "dhl": "DHL"}
@@ -186,10 +186,14 @@ async def _for_device(device: str, camera: str, camera_name: str, title: str, bo
                           camera=camera, cameraName=camera_name, who=who or previous.get("who"),
                           arrived=float(previous.get("arrived") or now), trail=trail, place=place,
                           cameras=cameras)
-    if previous.get("_pushed"):
-        state["_pushed"] = previous["_pushed"]
-    changed = (previous.get("camera") != camera or previous.get("who") != state.get("who")
-               or previous.get("place") != state.get("place"))
+    for key in _PRIVATE:
+        if previous.get(key):
+            state[key] = previous[key]
+    # Compared with what the phone is SHOWING, not with what the relay has stored: the presence hook
+    # stores a name the moment it arrives, before this runs.
+    shown = previous.get("_shown") or {}
+    showing_now = {"camera": camera, "who": state.get("who"), "place": state.get("place")}
+    changed = shown != showing_now
 
     if showing and row["activity_token"]:
         pushed = int(previous.get("_pushed") or 0)
@@ -202,7 +206,7 @@ async def _for_device(device: str, camera: str, camera_name: str, title: str, bo
                            "stale-date": now + CAP}}
         ok, detail = await apns.send_liveactivity(row["activity_token"], row["environment"], payload)
         if ok:
-            state["_pushed"] = now
+            state["_pushed"], state["_shown"] = now, showing_now
             db.touch_la_activity(device, VISIT, row["environment"], now, json.dumps(state), review_id)
             print(f"[liveactivity] {device[:8]}… visit: updated ({state['title']})", flush=True)
             return
@@ -240,6 +244,7 @@ async def _for_device(device: str, camera: str, camera_name: str, title: str, bo
     ok, detail = await apns.send_liveactivity(start["start_token"], start["environment"], payload)
     if ok:
         state["_pushed"] = now
+        state["_shown"] = {"camera": camera, "who": state.get("who"), "place": state.get("place")}
         db.touch_la_activity(device, VISIT, start["environment"], now, json.dumps(state), review_id)
         print(f"[liveactivity] {device[:8]}… visit: started ({state['title']})", flush=True)
     else:
@@ -258,6 +263,40 @@ def on_presence(camera: str, review_id: str, labels: Optional[list], now: Option
         db.la_present(camera, review_id, int(now if now is not None else time.time()), who)
     except Exception as exc:
         print(f"[liveactivity] {camera}: presence not recorded: {exc!r}", flush=True)
+
+
+async def push_names(now: Optional[int] = None) -> int:
+    """Send any visit card a name it has learned but not shown yet (a name usually arrives on a later
+    push of the visit, often one dedup kept off the phones, so no alert path carries it). Never
+    raises. Returns how many cards were updated."""
+    now = int(now if now is not None else time.time())
+    updated = 0
+    try:
+        rows = db.la_visits_with_tokens()
+    except Exception as exc:
+        print(f"[liveactivity] names: {exc!r}", flush=True)
+        return 0
+    for row in rows:
+        state = _load(row["state"])
+        shown = state.get("_shown") or {}
+        if not shown or not state.get("who") or shown.get("who") == state.get("who") or row["ending_at"] is not None:
+            continue
+        state["lastSeen"] = float(now)
+        state["title"], state["body"] = (t[:n] for t, n in zip(_visit_copy(state), (120, 200)))
+        payload = {"aps": {"timestamp": now, "event": "update", "content-state": _public(state),
+                           "stale-date": now + CAP}}
+        try:
+            ok, detail = await apns.send_liveactivity(row["activity_token"], row["environment"], payload)
+        except Exception as exc:
+            print(f"[liveactivity] names: {exc!r}", flush=True)
+            continue
+        if ok:
+            state["_pushed"] = now
+            state["_shown"] = {**shown, "who": state.get("who")}
+            db.la_set_state(row["device_token"], row["camera"], json.dumps(state))
+            updated += 1
+            print(f"[liveactivity] {row['device_token'][:8]}… visit: it's {state['who']}", flush=True)
+    return updated
 
 
 def on_review_final(camera: str, review_id: str, now: Optional[int] = None, who: Optional[str] = None,
