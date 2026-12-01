@@ -1,20 +1,25 @@
-"""Live Activities for person alerts — one per camera per phone (1.30.0; presence 1.37.0).
+"""Live Activities: one card per visit, up only while someone is there (1.30.0; presence 1.37.0;
+visits 1.38.0).
 
-When a person alert is delivered to a phone that has Live Activities on, the relay starts a Live
-Activity for that camera with the phone's push-to-start token, or — if one is already showing for that
-camera — updates it with the per-activity token the app reported.
+A person alert (or a car whose plate or face Frigate knows) delivered to a phone that has Live
+Activities on starts that phone's visit card with its push-to-start token. Further alerts on any camera
+keep the same card and, when the camera or the name changes, update it in place: who it is ("Grandma",
+"Taylor's Jeep"), where they are now, the cameras they passed through, and when they arrived (the card
+counts up from that by itself).
 
-It stays up only while someone is there (1.37.0). Each activity keeps the camera's reviews that are
-still open; when the last one's final arrives (Frigate saw them leave) it ends GRACE seconds later and
-leaves the Lock Screen at once. A new person alert in between calls the end off. If a final never
-comes, the sweeper ends it CAP seconds after the camera's last person alert.
+It stays up only while someone is there. The card keeps the reviews still open; when the last one's
+final arrives (Frigate saw them leave) it ends GRACE seconds later with a goodbye ("Left · here 3 min",
+or the AI line when the final already has one) shown for GOODBYE seconds, then leaves the Lock Screen.
+A new alert in between calls the end off. If a final never comes, the sweeper ends it CAP seconds after
+the last alert.
 
 Ending needs the activity's own push token, which iOS hands the app when the start push wakes it.
 `input-push-token: 1` on the start asks iOS 18+ for that token; the end goes out at priority 10,
 because at 5 iOS may hold it for hours on a phone that is locked and idle (it did: 2 hours).
 
 The ActivityKit types live in the app (`ApexAlertAttributes`); the JSON keys below must match its
-`ContentState` / attribute property names exactly.
+`ContentState` / attribute property names exactly. Every key added after 1.37.0 is optional there,
+and `title`/`body` always carry finished human copy, so older apps show names and goodbyes too.
 """
 import asyncio
 import json
@@ -24,25 +29,120 @@ from typing import Optional
 from . import apns, db
 
 GRACE = 15                         # after everyone left: a moment for them to come straight back
-CAP = 1200                         # backstop: ended this long after the last person alert, final or not
+GOODBYE = 12                       # how long the goodbye stays on the Lock Screen
+CAP = 1200                         # backstop: ended this long after the last alert, final or not
 TOKEN_WAIT = 180                   # an activity whose token never came is given up on this long after it's due
+REFRESH = CAP - 300                # an unchanged card is still re-pushed this often, so it never goes stale while someone's there
 SWEEP_EVERY = 10
+TRAIL = 4                          # cameras remembered on the card
 ATTRIBUTES_TYPE = "ApexAlertAttributes"
+VISIT = db.LA_VISIT
 _GONE = ("410", "BadDeviceToken", "Unregistered", "BadEnvironmentKeyInToken", "ExpiredToken")
+# Content-state keys the relay keeps for itself; never sent to the phone.
+_PRIVATE = ("_pushed",)
+
+# Frigate's delivery-company sub labels (cars), as a person would say them.
+_COMPANIES = {"amazon": "Amazon", "ups": "UPS", "fedex": "FedEx", "usps": "USPS", "dhl": "DHL"}
+
+
+def _base_label(label: str) -> str:
+    name = (label or "").lower()
+    return name[: -len("-verified")] if name.endswith("-verified") else name
 
 
 def is_person(labels: Optional[list]) -> bool:
-    for label in labels or []:
-        name = (label or "").lower()
-        if name.endswith("-verified"):
-            name = name[: -len("-verified")]
-        if name == "person":
-            return True
-    return False
+    return any(_base_label(label) == "person" for label in labels or [])
 
 
-def content_state(title: str, body: str, review_id: str, now: int) -> dict:
-    return {"title": title[:120], "body": body[:200], "reviewID": review_id, "lastSeen": float(now)}
+def _pretty(name: str) -> str:
+    """'Taylors_Jeep' → "Taylor's Jeep", 'grandma' → 'Grandma': Frigate names are identifiers."""
+    words = [w for w in str(name).replace("_", " ").split() if w]
+    if not words:
+        return ""
+    words = [w if any(ch.isupper() for ch in w[1:]) else w[:1].upper() + w[1:] for w in words]
+    first = words[0]
+    if len(words) > 1 and len(first) > 2 and first.endswith("s") and not first.endswith("ss") and "'" not in first:
+        words[0] = first[:-1] + "'s"
+    return " ".join(words)
+
+
+def who_from(labels: Optional[list], sub_labels: Optional[list], plate_name: str = "") -> Optional[str]:
+    """Who the alert is about, in words, when Frigate knows: faces on a person ('Grandma',
+    'Brandon & Grandma'), a known plate or car ("Taylor's Jeep"), a delivery company ('Amazon
+    driver' / 'Amazon van'). None for a stranger."""
+    names = []
+    for sub in sub_labels or []:
+        raw = str(sub or "").strip()
+        if not raw or raw.lower() in ("unknown plate", "unknown"):
+            continue
+        names.append(raw)
+    if plate_name:
+        names.insert(0, plate_name)
+    if not names:
+        return None
+    person = is_person(labels)
+    company = next((_COMPANIES[n.lower()] for n in names if n.lower() in _COMPANIES), None)
+    people = [n for n in names if n.lower() not in _COMPANIES]
+    if people:
+        pretty = list(dict.fromkeys(_pretty(n) for n in people if _pretty(n)))
+        return " & ".join(pretty[:2]) if pretty else None
+    if company:
+        return f"{company} driver" if person else f"{company} van"
+    return None
+
+
+def is_visitor(labels: Optional[list], who: Optional[str]) -> bool:
+    """A card is for a person, or for a car Frigate recognised (a stranger's car is just traffic)."""
+    if is_person(labels):
+        return True
+    return bool(who) and any(_base_label(label) in ("car", "truck", "motorcycle") for label in labels or [])
+
+
+def _place(camera_name: str, zones: Optional[list]) -> str:
+    zone = next((str(z) for z in zones or [] if z), "")
+    zone = zone.replace("_", " ").strip().title()
+    return f"{camera_name} · {zone}" if zone and zone.lower() not in camera_name.lower() else camera_name
+
+
+def _visit_copy(state: dict) -> tuple[str, str]:
+    """The finished words for any app's card: title and body."""
+    who = state.get("who") or "Someone"
+    where = state.get("cameraName") or ""
+    trail = state.get("trail") or []
+    if state.get("gone"):
+        stayed = max(0, int(state.get("lastSeen", 0) - state.get("arrived", state.get("lastSeen", 0))))
+        minutes = max(1, round(stayed / 60))
+        title = f"{who} left" if state.get("who") else "All clear"
+        body = state.get("summary") or f"Here {minutes} min" + (f" · {' → '.join(trail)}" if len(trail) > 1 else "")
+        return title, body
+    title = f"{who} · {where}" if where else who
+    body = " → ".join(trail) if len(trail) > 1 else (state.get("place") or where)
+    return title, body
+
+
+def content_state(title: str, body: str, review_id: str, now: int, **visit) -> dict:
+    """The ActivityKit content-state. `visit` carries the 1.38.0 fields (camera, cameraName, who,
+    arrived, trail, place, gone, summary); title and body are then rewritten from them."""
+    state = {"title": title[:120], "body": body[:200], "reviewID": review_id, "lastSeen": float(now)}
+    for key, value in visit.items():
+        if value is not None:
+            state[key] = value
+    if "camera" in state:
+        title, body = _visit_copy(state)
+        state["title"], state["body"] = title[:120], body[:200]
+    return state
+
+
+def _public(state: dict) -> dict:
+    return {k: v for k, v in state.items() if k not in _PRIVATE}
+
+
+def _load(raw: Optional[str]) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _gone(detail: str) -> bool:
@@ -50,92 +150,142 @@ def _gone(detail: str) -> bool:
 
 
 async def on_person_alert(device_tokens: list, camera: str, camera_name: str, title: str, body: str,
-                          review_id: str, labels: Optional[list]) -> None:
+                          review_id: str, labels: Optional[list], who: Optional[str] = None,
+                          zones: Optional[list] = None) -> None:
     """Fire-and-forget from /v1/notify after the alert went out. Never raises."""
-    if not camera or not is_person(labels):
+    if not camera or not is_visitor(labels, who):
         return
     now = int(time.time())
     for device in device_tokens:
         try:
-            await _for_device(device, camera, camera_name, title, body, review_id, now)
+            await _for_device(device, camera, camera_name or camera, title, body, review_id, now, who, zones)
         except Exception as exc:  # a Live Activity must never take the alert path down
             print(f"[liveactivity] {device[:8]}… {camera}: {exc!r}", flush=True)
 
 
 async def _for_device(device: str, camera: str, camera_name: str, title: str, body: str,
-                      review_id: str, now: int) -> None:
+                      review_id: str, now: int, who: Optional[str], zones: Optional[list]) -> None:
     start = db.la_start_token_for(device)
     if start is None:
         return
-    state = content_state(title, body, review_id, now)
-    row = db.la_activity_for(device, camera)
+    row = db.la_activity_for(device, VISIT)
     showing = row is not None and now - int(row["last_alert"]) < CAP
+    previous = _load(row["state"]) if showing else {}
+
+    trail = list(previous.get("trail") or [])
+    if not trail or trail[-1] != camera_name:
+        trail = (trail + [camera_name])[-TRAIL:]
+    # Every camera the visit touched (ids), for the card's "That's family" (mutes them all).
+    cameras = list(previous.get("cameras") or [])
+    if camera not in cameras:
+        cameras = (cameras + [camera])[-8:]
+    # A push without zones says nothing about where on the camera they are: keep what we knew.
+    place = (_place(camera_name, zones) if zones
+             else previous.get("place") if previous.get("camera") == camera and previous.get("place") else camera_name)
+    state = content_state(title, body, review_id, now,
+                          camera=camera, cameraName=camera_name, who=who or previous.get("who"),
+                          arrived=float(previous.get("arrived") or now), trail=trail, place=place,
+                          cameras=cameras)
+    if previous.get("_pushed"):
+        state["_pushed"] = previous["_pushed"]
+    changed = (previous.get("camera") != camera or previous.get("who") != state.get("who")
+               or previous.get("place") != state.get("place"))
 
     if showing and row["activity_token"]:
-        payload = {"aps": {"timestamp": now, "event": "update", "content-state": state,
+        pushed = int(previous.get("_pushed") or 0)
+        if not changed and now - pushed < REFRESH:
+            # Nothing on the card would change: no push (the hourly budget is for real changes).
+            state["_pushed"] = pushed
+            db.touch_la_activity(device, VISIT, row["environment"], now, json.dumps(state), review_id)
+            return
+        payload = {"aps": {"timestamp": now, "event": "update", "content-state": _public(state),
                            "stale-date": now + CAP}}
         ok, detail = await apns.send_liveactivity(row["activity_token"], row["environment"], payload)
         if ok:
-            db.touch_la_activity(device, camera, row["environment"], now, json.dumps(state), review_id)
-            print(f"[liveactivity] {device[:8]}… {camera}: updated", flush=True)
+            state["_pushed"] = now
+            db.touch_la_activity(device, VISIT, row["environment"], now, json.dumps(state), review_id)
+            print(f"[liveactivity] {device[:8]}… visit: updated ({state['title']})", flush=True)
             return
-        print(f"[liveactivity] {device[:8]}… {camera}: update failed {detail}", flush=True)
+        print(f"[liveactivity] {device[:8]}… visit: update failed {detail}", flush=True)
         if not _gone(detail):
+            db.touch_la_activity(device, VISIT, row["environment"], now, json.dumps(state), review_id)
             return                      # transient: don't stack a second activity on the first
-        db.delete_la_activity(device, camera)
+        db.delete_la_activity(device, VISIT)
     elif showing:
         # Started seconds ago and the app hasn't reported its update token yet: one is on screen
         # already, so don't start another.
-        db.touch_la_activity(device, camera, row["environment"], now, json.dumps(state), review_id)
+        db.touch_la_activity(device, VISIT, row["environment"], now, json.dumps(state), review_id)
         return
     elif row is not None:
-        db.delete_la_activity(device, camera)   # an old one for this camera: its token is dead weight
+        db.delete_la_activity(device, VISIT)   # an old visit: its token is dead weight
 
+    if not showing:
+        # A fresh visit starts here.
+        state = content_state(title, body, review_id, now, camera=camera, cameraName=camera_name, who=who,
+                              arrived=float(now), trail=[camera_name], place=_place(camera_name, zones),
+                              cameras=[camera])
     payload = {"aps": {
         "timestamp": now,
         "event": "start",
-        "content-state": state,
+        "content-state": _public(state),
         "attributes-type": ATTRIBUTES_TYPE,
-        "attributes": {"camera": camera, "cameraName": camera_name or camera},
+        "attributes": {"camera": camera, "cameraName": camera_name},
         # iOS 18+: give the activity its own push token (and wake the app to report it), without
         # which the relay can never end it.
         "input-push-token": 1,
         # No sound: the alert notification itself already rang. This only presents the activity.
-        "alert": {"title": title[:120], "body": body[:200]},
+        "alert": {"title": state["title"], "body": state["body"]},
         "stale-date": now + CAP,
     }}
     ok, detail = await apns.send_liveactivity(start["start_token"], start["environment"], payload)
     if ok:
-        db.touch_la_activity(device, camera, start["environment"], now, json.dumps(state), review_id)
-        print(f"[liveactivity] {device[:8]}… {camera}: started", flush=True)
+        state["_pushed"] = now
+        db.touch_la_activity(device, VISIT, start["environment"], now, json.dumps(state), review_id)
+        print(f"[liveactivity] {device[:8]}… visit: started ({state['title']})", flush=True)
     else:
-        print(f"[liveactivity] {device[:8]}… {camera}: start failed {detail}", flush=True)
+        print(f"[liveactivity] {device[:8]}… visit: start failed {detail}", flush=True)
         if _gone(detail):
             db.delete_la_start_token(device)
 
 
-def on_presence(camera: str, review_id: str, labels: Optional[list], now: Optional[int] = None) -> None:
-    """A person alert on this camera, delivered or not (dedup keeps a split visit off the phones):
-    any activity already showing for it stays up. Never raises."""
-    if not camera or not review_id or not is_person(labels):
+def on_presence(camera: str, review_id: str, labels: Optional[list], now: Optional[int] = None,
+                who: Optional[str] = None) -> None:
+    """Someone on a camera, delivered or not (dedup keeps a split visit off the phones): any visit
+    already showing stays up, and learns the name if this push has one. Never raises."""
+    if not camera or not review_id or not is_visitor(labels, who):
         return
     try:
-        db.la_camera_present(camera, review_id, int(now if now is not None else time.time()))
+        db.la_present(camera, review_id, int(now if now is not None else time.time()), who)
     except Exception as exc:
         print(f"[liveactivity] {camera}: presence not recorded: {exc!r}", flush=True)
 
 
-def on_review_final(camera: str, review_id: str, now: Optional[int] = None) -> None:
-    """A review on this camera finished. An activity with nothing else open on it ends in GRACE
-    seconds (the next sweep after that). Never raises."""
-    if not camera or not review_id:
+def on_review_final(camera: str, review_id: str, now: Optional[int] = None, who: Optional[str] = None,
+                    summary: Optional[str] = None) -> None:
+    """A review finished. A card with nothing else open on it ends in GRACE seconds (the next sweep
+    after that), saying goodbye with `summary` when the final carries Frigate's AI line. Never raises."""
+    if not review_id:
         return
     try:
-        n = db.la_camera_review_closed(camera, review_id, int(now if now is not None else time.time()) + GRACE)
+        line = (summary or "").strip()
+        n = db.la_review_closed(review_id, int(now if now is not None else time.time()) + GRACE, who,
+                                line[:200] if line else None)
         if n:
             print(f"[liveactivity] {camera}: everyone left (review {review_id}), ending {n} in {GRACE}s", flush=True)
     except Exception as exc:
         print(f"[liveactivity] {camera}: final not recorded: {exc!r}", flush=True)
+
+
+def _goodbye(row, now: int) -> dict:
+    state = _load(row["state"])
+    if not state:
+        return content_state("", "", "", int(row["last_alert"]))
+    state["gone"] = True
+    state["lastSeen"] = float(min(now, int(row["ending_at"]) - GRACE) if row["ending_at"] is not None
+                              else int(row["last_alert"]))
+    if "camera" in state:
+        state["title"], state["body"] = (t[:n] for t, n in zip(_visit_copy(state), (120, 200)))
+    return _public(state)
 
 
 async def sweep_once(now: Optional[int] = None) -> int:
@@ -143,7 +293,7 @@ async def sweep_once(now: Optional[int] = None) -> int:
     now = int(now if now is not None else time.time())
     closed = 0
     for row in db.la_due_activities(now, now - CAP):
-        device, camera = row["device_token"], row["camera"]
+        device, key = row["device_token"], row["camera"]
         token = row["activity_token"]
         due = int(row["ending_at"]) if row["ending_at"] is not None else int(row["last_alert"]) + CAP
         if not token:
@@ -151,21 +301,22 @@ async def sweep_once(now: Optional[int] = None) -> int:
             # may still come (the app reports it when iOS wakes it), so wait a little before letting go.
             if now - due < TOKEN_WAIT:
                 continue
-            print(f"[liveactivity] {device[:8]}… {camera}: can't end, the phone never sent its token", flush=True)
-            db.delete_la_activity(device, camera)
+            print(f"[liveactivity] {device[:8]}… {key}: can't end, the phone never sent its token", flush=True)
+            db.delete_la_activity(device, key)
             closed += 1
             continue
-        state = json.loads(row["state"]) if row["state"] else content_state("", "", "", int(row["last_alert"]))
-        # Off the Lock Screen at once: it only belongs there while someone is.
-        payload = {"aps": {"timestamp": now, "event": "end", "content-state": state, "dismissal-date": now}}
+        state = _goodbye(row, now)
+        # The goodbye for a moment, then off the Lock Screen: it only belongs there while someone is.
+        payload = {"aps": {"timestamp": now, "event": "end", "content-state": state,
+                           "dismissal-date": now + (GOODBYE if key == VISIT else 0)}}
         ok, detail = await apns.send_liveactivity(token, row["environment"], payload, priority=10)
         if not ok and not _gone(detail):
-            print(f"[liveactivity] {device[:8]}… {camera}: end failed {detail}, retrying", flush=True)
+            print(f"[liveactivity] {device[:8]}… {key}: end failed {detail}, retrying", flush=True)
             continue                # transient: try again next sweep
         why = "everyone left" if row["ending_at"] is not None else f"no final in {CAP // 60} min"
-        print(f"[liveactivity] {device[:8]}… {camera}: ended ({why})" if ok
-              else f"[liveactivity] {device[:8]}… {camera}: already gone ({detail})", flush=True)
-        db.delete_la_activity(device, camera)
+        print(f"[liveactivity] {device[:8]}… {key}: ended ({why}: {state.get('title', '')})" if ok
+              else f"[liveactivity] {device[:8]}… {key}: already gone ({detail})", flush=True)
+        db.delete_la_activity(device, key)
         closed += 1
     return closed
 

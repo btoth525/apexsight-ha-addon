@@ -59,7 +59,7 @@ async def fake_send(token, environment, payload, collapse_id=""):
     return True, "ok"
 
 
-async def no_la(*args):
+async def no_la(*args, **k):
     return None
 
 apns.send_to_token = fake_send

@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.38.0
+
+- **One Live Activity per visit.** The card follows whoever it is around the house instead of one
+  card per camera: the camera they're on now (and the zone, when Frigate names one), the cameras they
+  came through ("Front Driveway → Doorbell"), and when they arrived, so the card counts up by itself.
+  Pushes go out only when something on the card changes (camera, name, zone), plus a refresh before
+  it could go stale.
+- **Who it is.** Frigate's face and car names ("Grandma", "Taylors_Jeep" → "Taylor's Jeep"), a plate
+  from the app's registry, delivery companies ("Amazon van", "UPS driver"). Names learned on any stage
+  (the final too) stick to the visit. A car Frigate recognises starts a card; a stranger's car doesn't.
+- **A goodbye.** When everyone has left, the end push says who left and either Frigate's AI line (when
+  the final carries one) or how long they stayed and where they went, for 12 seconds, then the card
+  goes. `title`/`body` always carry finished words, so older apps show names and goodbyes too.
+- Finals match on the review id alone; presence on any camera keeps the visit up. Token reports for the
+  camera an activity started on land on the visit. 1.37.0 per-camera rows drain as before.
+
 ## 1.37.0
 
 - **Live Activities stay up only while someone is there.** Each activity keeps the camera's open

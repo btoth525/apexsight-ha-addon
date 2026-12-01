@@ -646,14 +646,16 @@ def liveactivity_activity(body: LiveActivityTokenIn, _: None = Depends(rate_limi
     _require_registered_device(body.pairing_code, body.device_token)
     env = body.environment if body.environment in ("production", "sandbox") else "production"
     token = _hex_token(body.activity_token)
-    who = f"{body.device_token[:8]}… {body.camera}"
+    # The phone names the camera its activity started on; since 1.38.0 that activity is its visit.
+    row = db.la_activity_reported(body.device_token, body.camera)
+    key = row["camera"] if row is not None else db.LA_VISIT
+    who = f"{body.device_token[:8]}… {key}"
     if token:
-        db.set_la_activity_token(body.device_token, body.camera, token, env)
+        db.set_la_activity_token(body.device_token, key, token, env)
         print(f"[liveactivity] {who}: phone sent its activity token", flush=True)
         return {"ok": True}
-    # An activity ended on the phone. Forget the camera's row only if it is that activity's: a newer
-    # one may have started on the camera since (the phone reports the end a little after the fact).
-    row = db.la_activity_for(body.device_token, body.camera)
+    # An activity ended on the phone. Forget the row only if it is that activity's: a newer one may
+    # have started since (the phone reports the end a little after the fact).
     ended = _hex_token(body.ended_token)
     if row is None:
         pass
@@ -662,7 +664,7 @@ def liveactivity_activity(body: LiveActivityTokenIn, _: None = Depends(rate_limi
     elif not ended and int(time.time()) - int(row["last_alert"]) < 30 and row["ending_at"] is None:
         print(f"[liveactivity] {who}: an activity ended just after a fresh alert; keeping the row", flush=True)
     else:
-        db.delete_la_activity(body.device_token, body.camera)
+        db.delete_la_activity(body.device_token, key)
         print(f"[liveactivity] {who}: ended on the phone", flush=True)
     return {"ok": True}
 
@@ -1389,6 +1391,21 @@ def _merge_final(body: NotifyIn, style, title: str, text: str,
     return title, text, snapshot_url, thumbnail_url
 
 
+def _visitor_name(code: str, body: "NotifyIn") -> Optional[str]:
+    """Who a review is about, for the Live Activity: Frigate's face / car names, or a plate the app's
+    registry knows. Never raises (a name is a nicety; the alert path must not depend on it)."""
+    try:
+        plate_name = ""
+        if body.recognized_license_plate:
+            raw = db.get_config(f"style:{code}")
+            style = json.loads(raw) if raw else {}
+            if isinstance(style, dict):
+                plate_name = render._known_plate_name(body.recognized_license_plate, style.get("knownPlates")) or ""
+        return liveactivity.who_from(body.labels, body.sub_labels, plate_name)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 @app.post("/v1/notify")
 async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
     if not apns.is_configured():
@@ -1401,11 +1418,14 @@ async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
     # Live Activities follow who is there (1.37.0), whatever happens to this push below (disarm,
     # snooze, dedup, mutes): a person alert keeps the camera's showing activity up; the review's
     # final may end it.
+    la_who = None
     if not body.kind and not body.is_description and body.review_id and body.camera:
+        la_who = _visitor_name(code, body)
         if (body.stage or "alert") == "final":
-            liveactivity.on_review_final(body.camera, body.review_id)
+            liveactivity.on_review_final(body.camera, body.review_id, who=la_who,
+                                         summary=body.ai_title or body.ai_summary)
         else:
-            liveactivity.on_presence(body.camera, body.review_id, body.labels)
+            liveactivity.on_presence(body.camera, body.review_id, body.labels, who=la_who)
 
     # Household HARD gate — Disarm / global Snooze-all. Set in REAL TIME from six contexts (the app,
     # a widget, Siri, the watch, CarPlay, a Focus) via /v1/gate, so it stays the household source of
@@ -1690,7 +1710,8 @@ async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
     if (result.get("delivered") and not body.silent and not body.is_description and not body.announce
             and not body.kind and not follow_up):
         _keep(asyncio.create_task(liveactivity.on_person_alert(
-            result["delivered"], body.camera, body.camera_name, title, text, body.review_id, body.labels)))
+            result["delivered"], body.camera, body.camera_name, title, text, body.review_id, body.labels,
+            who=la_who, zones=body.zones)))
     # If ANY reachable device failed for a TRANSIENT reason (APNs timeout / 5xx / 429 — NOT a
     # permanent bad-token prune, and NOT a per-device mute), signal failure so the bridge leaves the
     # stage unstamped and retries on the review's next update. Previously this only fired when EVERY

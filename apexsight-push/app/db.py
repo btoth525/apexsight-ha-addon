@@ -450,6 +450,9 @@ def migrate_pairing_codes(old_codes: set[str], new_code: str) -> int:
 
 # ---- Live Activities -----------------------------------------------------------------------------
 
+# The row key of a phone's one visit activity (1.38.0); older rows are keyed by camera.
+LA_VISIT = "_visit"
+
 def set_la_start_token(device_token: str, start_token: str, environment: str) -> None:
     with _conn() as c:
         c.execute(
@@ -509,37 +512,68 @@ def _add_review(raw: Optional[str], review_id: str) -> str:
     return json.dumps(reviews)
 
 
-def la_camera_present(camera: str, review_id: str, when: int) -> int:
-    """Someone is on this camera (a person alert, even one dedup kept off the phones): every activity
-    already showing for it stays up and counts this review as open. Returns rows touched."""
+def _merge_state(raw: Optional[str], **changes) -> str:
+    try:
+        state = json.loads(raw or "{}")
+    except (ValueError, TypeError):
+        state = {}
+    if not isinstance(state, dict):
+        state = {}
+    for key, value in changes.items():
+        if value is not None:
+            state[key] = value
+    return json.dumps(state)
+
+
+def la_present(camera: str, review_id: str, when: int, who: Optional[str] = None) -> int:
+    """Someone is there (an alert on `camera`, even one dedup kept off the phones): every visit
+    activity (and a 1.37.0 activity for that camera) stays up and counts this review as open; a
+    name learned now is kept for the card. Returns rows touched."""
     with _conn() as c:
-        rows = c.execute("SELECT device_token, open_reviews FROM la_activities WHERE camera=?", (camera,)).fetchall()
+        rows = c.execute("SELECT device_token, camera, open_reviews, state FROM la_activities "
+                         "WHERE camera=? OR camera=?", (camera, LA_VISIT)).fetchall()
         for row in rows:
-            c.execute("UPDATE la_activities SET open_reviews=?, ending_at=NULL, last_alert=MAX(last_alert, ?) "
-                      "WHERE device_token=? AND camera=?",
-                      (_add_review(row["open_reviews"], review_id), when, row["device_token"], camera))
+            c.execute("UPDATE la_activities SET open_reviews=?, ending_at=NULL, last_alert=MAX(last_alert, ?), "
+                      "state=? WHERE device_token=? AND camera=?",
+                      (_add_review(row["open_reviews"], review_id), when,
+                       _merge_state(row["state"], who=who) if who else row["state"],
+                       row["device_token"], row["camera"]))
         return len(rows)
 
 
-def la_camera_review_closed(camera: str, review_id: str, end_at: int) -> int:
-    """A review on this camera finished (its final). Activities whose last open review that was are
-    set to end at `end_at`. Returns how many were set to end."""
+def la_review_closed(review_id: str, end_at: int, who: Optional[str] = None,
+                     summary: Optional[str] = None) -> int:
+    """A review finished (its final). Review ids are unique across cameras, so every activity that
+    holds it lets go of it; one with nothing else open is set to end at `end_at`, keeping what the
+    goodbye says (who, the AI line if the final had one). Returns how many were set to end."""
     ending = 0
     with _conn() as c:
-        rows = c.execute("SELECT device_token, open_reviews FROM la_activities WHERE camera=?", (camera,)).fetchall()
+        rows = c.execute("SELECT device_token, camera, open_reviews, state FROM la_activities").fetchall()
         for row in rows:
             reviews = _reviews(row["open_reviews"])
             if review_id not in reviews:
                 continue
             reviews.remove(review_id)
             if reviews:
-                c.execute("UPDATE la_activities SET open_reviews=? WHERE device_token=? AND camera=?",
-                          (json.dumps(reviews), row["device_token"], camera))
+                c.execute("UPDATE la_activities SET open_reviews=?, state=? WHERE device_token=? AND camera=?",
+                          (json.dumps(reviews), _merge_state(row["state"], who=who),
+                           row["device_token"], row["camera"]))
             else:
-                c.execute("UPDATE la_activities SET open_reviews='[]', ending_at=? WHERE device_token=? AND camera=?",
-                          (end_at, row["device_token"], camera))
+                state = _merge_state(row["state"], who=who, summary=summary or "")
+                c.execute("UPDATE la_activities SET open_reviews='[]', ending_at=?, state=? "
+                          "WHERE device_token=? AND camera=?", (end_at, state, row["device_token"], row["camera"]))
                 ending += 1
     return ending
+
+
+def la_activity_reported(device_token: str, camera: str) -> Optional[sqlite3.Row]:
+    """The row a phone's report about its activity for `camera` belongs to: that camera's own
+    (1.37.0), else the phone's visit (whose activity names the camera it started on)."""
+    with _conn() as c:
+        return (c.execute("SELECT * FROM la_activities WHERE device_token=? AND camera=?",
+                          (device_token, camera)).fetchone()
+                or c.execute("SELECT * FROM la_activities WHERE device_token=? AND camera=?",
+                             (device_token, LA_VISIT)).fetchone())
 
 
 def la_due_activities(now: int, oldest_alert: int) -> list[sqlite3.Row]:
