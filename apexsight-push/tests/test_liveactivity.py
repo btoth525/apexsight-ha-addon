@@ -39,6 +39,16 @@ async def fake_send(token, environment, payload, priority=10):
 apns.send_liveactivity = fake_send
 liveactivity.apns.send_liveactivity = fake_send
 
+channels = {"next": None, "made": 0}
+
+
+async def fake_channel(environment):
+    channels["made"] += 1
+    return (channels["next"], "ok") if channels["next"] else (None, "400 BroadcastFeatureNotEnabled")
+
+apns.create_broadcast_channel = fake_channel
+liveactivity.apns.create_broadcast_channel = fake_channel
+
 DEV = "a" * 64
 OTHER = "b" * 64
 START = "c" * 64
@@ -242,6 +252,39 @@ with TestClient(m.app) as c:
     check("an old per-camera activity still ends, off the Lock Screen at once",
           asyncio.run(liveactivity.sweep_once(now=now + liveactivity.GRACE)) == 1 and sent
           and sent[0][1]["aps"]["dismissal-date"] == sent[0][1]["aps"]["timestamp"])
+
+    # --- broadcast channels: unavailable → tokens (and Apple isn't asked again for an hour)
+    check("broadcast off: the start asked for a token, Apple was asked for a channel once",
+          channels["made"] == 1)
+    db.delete_la_activity(DEV, V)
+    alert(["person"], review="b0")
+    check("...and not again within the hour", channels["made"] == 1)
+
+    # --- broadcast on: the card listens on the phone's own channel; no token needed to end it
+    db.delete_la_activity(DEV, V)
+    db.set_config("la_broadcast_retry_at", "0")
+    channels["next"] = "Q0gx"
+    sent.clear()
+    alert(["person"], review="b1")
+    aps = sent[0][1]["aps"] if sent else {}
+    check("start subscribes the card to the phone's channel instead of asking for a token",
+          aps.get("input-push-channel") == "Q0gx" and "input-push-token" not in aps)
+    check("the card is reachable at once: no waiting for the phone",
+          db.la_activity_for(DEV, V)["activity_token"] == "channel:Q0gx")
+    db.delete_la_activity(DEV, V)
+    alert(["person"], review="b2")
+    check("one channel per phone, reused", channels["made"] == 2)
+    liveactivity.on_review_final("doorbell", "b2", now=now)
+    sent.clear()
+    check("ended on the channel", asyncio.run(liveactivity.sweep_once(now=now + liveactivity.GRACE)) == 1
+          and sent and sent[0][0] == "channel:Q0gx" and sent[0][1]["aps"]["event"] == "end")
+    db.set_config("la_broadcast", "off")
+    db.delete_la_activity(DEV, V)
+    sent.clear()
+    alert(["person"], review="b3")
+    check("la_broadcast=off goes back to tokens", sent and "input-push-token" in sent[0][1]["aps"])
+    db.set_config("la_broadcast", "")
+    db.delete_la_activity(DEV, V)
 
     # --- turning it off
     r = c.post("/v1/liveactivity/register", json={"pairing_code": CODE, "device_token": DEV, "start_token": ""})

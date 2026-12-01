@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.39.0
+
+- **Live Activities on broadcast channels, when the app has the Broadcast capability.** Each phone
+  gets its own APNs broadcast channel (made on first use, kept in config `la_channel:<env>:<device>`,
+  storing the latest message for an offline phone). The card subscribes to it at start
+  (`input-push-channel`), and updates and the end go out on it: no token from the phone is needed, so
+  a phone that never wakes the app in the background still clears. Until the capability is on, Apple
+  answers `BroadcastFeatureNotEnabled`, the relay logs it, falls back to per-activity tokens and asks
+  again an hour later, so turning the capability on in the developer portal switches it over by
+  itself. `la_broadcast` = `off` forces tokens.
+
 ## 1.38.1
 
 - **A name learned mid-visit reaches the card.** Changes are compared with what the phone is showing,

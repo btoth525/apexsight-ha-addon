@@ -13,9 +13,13 @@ or the AI line when the final already has one) shown for GOODBYE seconds, then l
 A new alert in between calls the end off. If a final never comes, the sweeper ends it CAP seconds after
 the last alert.
 
-Ending needs the activity's own push token, which iOS hands the app when the start push wakes it.
-`input-push-token: 1` on the start asks iOS 18+ for that token; the end goes out at priority 10,
-because at 5 iOS may hold it for hours on a phone that is locked and idle (it did: 2 hours).
+Ending needs a way to reach the card. Best (1.39.0): each phone has its own broadcast channel; the
+start subscribes the card to it (`input-push-channel`), and updates and the end go out on the
+channel, with no token from the phone needed: a phone that never wakes the app in the background
+(the wife's did exactly that) still clears. Until the app has the Broadcast capability, the relay
+falls back to the activity's own push token, which iOS hands the app when the start push wakes it
+(`input-push-token: 1` asks iOS 18+ for one). Ends go out at priority 10, because at 5 iOS may hold
+one for hours on a phone that is locked and idle (it did: 2 hours).
 
 The ActivityKit types live in the app (`ApexAlertAttributes`); the JSON keys below must match its
 `ContentState` / attribute property names exactly. Every key added after 1.37.0 is optional there,
@@ -228,29 +232,67 @@ async def _for_device(device: str, camera: str, camera_name: str, title: str, bo
         state = content_state(title, body, review_id, now, camera=camera, cameraName=camera_name, who=who,
                               arrived=float(now), trail=[camera_name], place=_place(camera_name, zones),
                               cameras=[camera])
-    payload = {"aps": {
+    channel = await channel_for(device, start["environment"])
+    aps = {
         "timestamp": now,
         "event": "start",
         "content-state": _public(state),
         "attributes-type": ATTRIBUTES_TYPE,
         "attributes": {"camera": camera, "cameraName": camera_name},
-        # iOS 18+: give the activity its own push token (and wake the app to report it), without
-        # which the relay can never end it.
-        "input-push-token": 1,
         # No sound: the alert notification itself already rang. This only presents the activity.
         "alert": {"title": state["title"], "body": state["body"]},
         "stale-date": now + CAP,
-    }}
-    ok, detail = await apns.send_liveactivity(start["start_token"], start["environment"], payload)
+    }
+    if channel:
+        # iOS 18+: the card listens on this phone's broadcast channel, so the relay can update and
+        # end it with no token from the phone at all (a phone that never wakes the app still clears).
+        aps["input-push-channel"] = channel
+    else:
+        # iOS 18+: give the activity its own push token (and wake the app to report it), without
+        # which the relay can never end it.
+        aps["input-push-token"] = 1
+    ok, detail = await apns.send_liveactivity(start["start_token"], start["environment"], {"aps": aps})
     if ok:
         state["_pushed"] = now
         state["_shown"] = {"camera": camera, "who": state.get("who"), "place": state.get("place")}
         db.touch_la_activity(device, VISIT, start["environment"], now, json.dumps(state), review_id)
+        if channel:
+            db.set_la_activity_token(device, VISIT, apns.CHANNEL_PREFIX + channel, start["environment"])
         print(f"[liveactivity] {device[:8]}… visit: started ({state['title']})", flush=True)
     else:
         print(f"[liveactivity] {device[:8]}… visit: start failed {detail}", flush=True)
         if _gone(detail):
             db.delete_la_start_token(device)
+
+
+BROADCAST_RETRY = 3600             # after Apple refuses a channel (capability off), ask again this much later
+
+
+async def channel_for(device: str, environment: str) -> Optional[str]:
+    """This phone's broadcast channel, made on first use; None when broadcast is off (the
+    Broadcast capability isn't enabled for the app yet, or `la_broadcast` is set to "off"), and then
+    the relay falls back to per-activity tokens. Never raises."""
+    try:
+        if (db.get_config("la_broadcast", "") or "").lower() == "off":
+            return None
+        key = f"la_channel:{environment}:{device}"
+        stored = db.get_config(key, "")
+        if stored:
+            return stored
+        retry_at = int(db.get_config("la_broadcast_retry_at", "0") or 0)
+        if int(time.time()) < retry_at:
+            return None
+        channel, detail = await apns.create_broadcast_channel(environment)
+        if not channel:
+            db.set_config("la_broadcast_retry_at", str(int(time.time()) + BROADCAST_RETRY))
+            print(f"[liveactivity] broadcast channels unavailable ({detail}); using per-phone tokens", flush=True)
+            return None
+        db.set_config(key, channel)
+        print(f"[liveactivity] {device[:8]}… has its own broadcast channel now", flush=True)
+        return channel
+    except Exception as exc:
+        print(f"[liveactivity] broadcast channel: {exc!r}", flush=True)
+        return None
 
 
 def on_presence(camera: str, review_id: str, labels: Optional[list], now: Optional[int] = None,

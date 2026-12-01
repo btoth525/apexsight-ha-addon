@@ -149,11 +149,83 @@ async def send_to_token(
     return False, f"{resp.status_code} {reason}".strip()
 
 
+# A Live Activity subscribed to a broadcast channel (relay 1.39.0) is stored with this prefix instead
+# of a per-activity token, so every caller of send_liveactivity reaches it the same way.
+CHANNEL_PREFIX = "channel:"
+_MANAGE_HOSTS = {"production": "https://api-manage-broadcast.push.apple.com:2196",
+                 "sandbox": "https://api-manage-broadcast.sandbox.push.apple.com:2195"}
+# Apple documents api.push.apple.com for broadcasts; its own examples use api-broadcast.*. Try both.
+_BROADCAST_HOSTS = {"production": ("https://api.push.apple.com", "https://api-broadcast.push.apple.com"),
+                    "sandbox": ("https://api.sandbox.push.apple.com", "https://api-broadcast.sandbox.push.apple.com")}
+
+
+def _effective(environment: str, env_mode: str) -> str:
+    effective = environment if env_mode == "auto" else env_mode
+    return "sandbox" if effective == "sandbox" else "production"
+
+
+async def create_broadcast_channel(environment: str) -> tuple[Optional[str], str]:
+    """A new Live Activity broadcast channel that keeps the latest message for an offline phone.
+    Returns (channel id, detail); (None, reason) when broadcast isn't enabled for the app (the
+    Broadcast capability in the developer portal) or APNs refused."""
+    p8, key_id, team_id, bundle_id, env_mode = _credentials()
+    url = f"{_MANAGE_HOSTS[_effective(environment, env_mode)]}/1/apps/{bundle_id}/channels"
+    headers = {"authorization": f"bearer {_provider_token(p8, key_id, team_id)}"}
+    try:
+        resp = await _apns_client().post(url, headers=headers,
+                                         content=json.dumps({"message-storage-policy": 1, "push-type": "LiveActivity"}))
+    except httpx.HTTPError as exc:
+        return None, f"network error: {exc}"
+    channel = resp.headers.get("apns-channel-id")
+    if resp.status_code in (200, 201) and channel:
+        return channel, "ok"
+    try:
+        reason = resp.json().get("reason", "")
+    except Exception:
+        reason = resp.text.strip()
+    return None, f"{resp.status_code} {reason}".strip()
+
+
+async def _send_broadcast(channel: str, environment: str, payload: dict, priority: int) -> tuple[bool, str]:
+    p8, key_id, team_id, bundle_id, env_mode = _credentials()
+    aps = payload.get("aps") or {}
+    # Kept for a phone that's offline: an end for up to an hour, an update for ten minutes.
+    expiration = int(time.time()) + (3600 if aps.get("event") == "end" else 600)
+    headers = {
+        "authorization": f"bearer {_provider_token(p8, key_id, team_id)}",
+        "apns-push-type": "liveactivity",
+        "apns-channel-id": channel,
+        "apns-priority": str(priority),
+        "apns-expiration": str(expiration),
+    }
+    detail = "no broadcast host"
+    for host in _BROADCAST_HOSTS[_effective(environment, env_mode)]:
+        try:
+            resp = await _apns_client().post(f"{host}/4/broadcasts/apps/{bundle_id}", headers=headers,
+                                             content=json.dumps(payload))
+        except httpx.HTTPError as exc:
+            detail = f"network error: {exc}"
+            continue
+        if resp.status_code == 200:
+            return True, "ok"
+        try:
+            reason = resp.json().get("reason", "")
+        except Exception:
+            reason = resp.text.strip()
+        detail = f"{resp.status_code} {reason}".strip()
+        if resp.status_code != 404:
+            break
+    return False, detail
+
+
 async def send_liveactivity(token: str, environment: str, payload: dict, priority: int = 10) -> tuple[bool, str]:
-    """Send one ActivityKit push (start / update / end) to a push-to-start or per-activity token.
+    """Send one ActivityKit push (start / update / end) to a push-to-start or per-activity token, or
+    (a token stored as `channel:<id>`) on that activity's broadcast channel.
 
     Same provider token as alerts; Live Activity pushes go to `<bundle>.push-type.liveactivity` with
     `apns-push-type: liveactivity`. Returns (ok, detail) like `send_to_token`."""
+    if token.startswith(CHANNEL_PREFIX):
+        return await _send_broadcast(token[len(CHANNEL_PREFIX):], environment, payload, priority)
     p8, key_id, team_id, bundle_id, env_mode = _credentials()
     headers = {
         "authorization": f"bearer {_provider_token(p8, key_id, team_id)}",
