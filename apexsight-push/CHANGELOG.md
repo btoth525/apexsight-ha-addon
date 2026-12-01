@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.37.0
+
+- **Live Activities stay up only while someone is there.** Each activity keeps the camera's open
+  reviews; when the last one's final arrives (Frigate saw them leave) it ends 15 s later and leaves
+  the Lock Screen at once. A person coming back within those seconds calls the end off. Finals and
+  person alerts count even when the push itself is suppressed (disarm, snooze, dedup). Backstop: 20
+  minutes after the camera's last person alert, final or not (was a flat 5 minutes after the alert,
+  however long anyone stayed).
+- **The end actually lands.** It goes out at APNs priority 10, not 5: at 5 iOS may hold it for hours
+  on a locked, idle phone (one stayed up 2 hours). The start now carries `input-push-token: 1` so
+  iOS 18+ gives the activity the update token needed to end it. An activity whose token hasn't come
+  yet is kept for 3 minutes so a late token can still end it, instead of being forgotten at once.
+- A phone reporting an ended activity no longer wipes a newer one on the same camera
+  (`ended_token`, or a fresh-alert guard for older apps). Every start, token, end and give-up is
+  logged with the phone's token prefix.
+
 ## 1.36.1
 
 - **Property Radar: a save from an older app keeps the house's spot.** A phone that doesn't know

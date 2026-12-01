@@ -609,6 +609,7 @@ class LiveActivityTokenIn(BaseModel):
     device_token: str = Field(min_length=32, max_length=200)
     camera: str = Field(min_length=1, max_length=64)
     activity_token: str = Field(default="", max_length=400)  # empty = that activity ended on the phone
+    ended_token: str = Field(default="", max_length=400)     # with an empty one: the token of the one that ended
     environment: str = "production"
 
 
@@ -645,10 +646,24 @@ def liveactivity_activity(body: LiveActivityTokenIn, _: None = Depends(rate_limi
     _require_registered_device(body.pairing_code, body.device_token)
     env = body.environment if body.environment in ("production", "sandbox") else "production"
     token = _hex_token(body.activity_token)
+    who = f"{body.device_token[:8]}… {body.camera}"
     if token:
         db.set_la_activity_token(body.device_token, body.camera, token, env)
+        print(f"[liveactivity] {who}: phone sent its activity token", flush=True)
+        return {"ok": True}
+    # An activity ended on the phone. Forget the camera's row only if it is that activity's: a newer
+    # one may have started on the camera since (the phone reports the end a little after the fact).
+    row = db.la_activity_for(body.device_token, body.camera)
+    ended = _hex_token(body.ended_token)
+    if row is None:
+        pass
+    elif ended and row["activity_token"] and row["activity_token"] != ended:
+        print(f"[liveactivity] {who}: an older activity ended; the current one stays", flush=True)
+    elif not ended and int(time.time()) - int(row["last_alert"]) < 30 and row["ending_at"] is None:
+        print(f"[liveactivity] {who}: an activity ended just after a fresh alert; keeping the row", flush=True)
     else:
         db.delete_la_activity(body.device_token, body.camera)
+        print(f"[liveactivity] {who}: ended on the phone", flush=True)
     return {"ok": True}
 
 
@@ -1382,6 +1397,15 @@ async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
     if not db.devices_for(code):
         # Nothing registered under this code yet — not an error the bridge should retry on.
         return {"ok": True, "devices": 0, "sent": 0, "note": "no devices for pairing code"}
+
+    # Live Activities follow who is there (1.37.0), whatever happens to this push below (disarm,
+    # snooze, dedup, mutes): a person alert keeps the camera's showing activity up; the review's
+    # final may end it.
+    if not body.kind and not body.is_description and body.review_id and body.camera:
+        if (body.stage or "alert") == "final":
+            liveactivity.on_review_final(body.camera, body.review_id)
+        else:
+            liveactivity.on_presence(body.camera, body.review_id, body.labels)
 
     # Household HARD gate — Disarm / global Snooze-all. Set in REAL TIME from six contexts (the app,
     # a widget, Siri, the watch, CarPlay, a Focus) via /v1/gate, so it stays the household source of

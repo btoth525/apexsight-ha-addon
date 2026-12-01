@@ -5,6 +5,7 @@ Three concerns:
   * devices  — every iOS device token, tied to its household pairing code
   * (pairings are implicit: a pairing code is just the set of devices sharing it)
 """
+import json
 import sqlite3
 import time
 import uuid
@@ -136,6 +137,13 @@ def init() -> None:
             c.execute("ALTER TABLE push_log ADD COLUMN state TEXT NOT NULL DEFAULT 'sent'")
         except sqlite3.OperationalError:
             pass
+        # la_activities presence (1.37.0): the camera's reviews still open on this activity (JSON
+        # list) and, once the last one closed, when to end it.
+        for column in ("open_reviews TEXT", "ending_at INTEGER"):
+            try:
+                c.execute(f"ALTER TABLE la_activities ADD COLUMN {column}")
+            except sqlite3.OperationalError:
+                pass
 
 
 @contextmanager
@@ -469,16 +477,76 @@ def la_activity_for(device_token: str, camera: str) -> Optional[sqlite3.Row]:
                          (device_token, camera)).fetchone()
 
 
-def touch_la_activity(device_token: str, camera: str, environment: str, when: int, state: str) -> None:
+def touch_la_activity(device_token: str, camera: str, environment: str, when: int, state: str,
+                      review_id: str = "") -> None:
     """Record a person alert on this camera for this phone (creates the row on a fresh start) and the
-    content it showed, which the sweeper's end push repeats."""
+    content it showed, which the sweeper's end push repeats. The review joins the activity's open
+    reviews and any pending end is called off: someone is there."""
     with _conn() as c:
+        row = c.execute("SELECT open_reviews FROM la_activities WHERE device_token=? AND camera=?",
+                        (device_token, camera)).fetchone()
+        reviews = _add_review(row["open_reviews"] if row else None, review_id)
         c.execute(
-            "INSERT INTO la_activities(device_token, camera, activity_token, environment, last_alert, state) "
-            "VALUES (?,?,NULL,?,?,?) ON CONFLICT(device_token, camera) DO UPDATE SET "
-            "last_alert=excluded.last_alert, state=excluded.state",
-            (device_token, camera, environment, when, state),
+            "INSERT INTO la_activities(device_token, camera, activity_token, environment, last_alert, state, "
+            "open_reviews, ending_at) VALUES (?,?,NULL,?,?,?,?,NULL) ON CONFLICT(device_token, camera) DO UPDATE SET "
+            "last_alert=excluded.last_alert, state=excluded.state, open_reviews=excluded.open_reviews, ending_at=NULL",
+            (device_token, camera, environment, when, state, reviews),
         )
+
+
+def _reviews(raw: Optional[str]) -> list:
+    try:
+        value = json.loads(raw or "[]")
+    except (ValueError, TypeError):
+        return []
+    return [r for r in value if isinstance(r, str)] if isinstance(value, list) else []
+
+
+def _add_review(raw: Optional[str], review_id: str) -> str:
+    reviews = _reviews(raw)
+    if review_id and review_id not in reviews:
+        reviews = (reviews + [review_id])[-20:]
+    return json.dumps(reviews)
+
+
+def la_camera_present(camera: str, review_id: str, when: int) -> int:
+    """Someone is on this camera (a person alert, even one dedup kept off the phones): every activity
+    already showing for it stays up and counts this review as open. Returns rows touched."""
+    with _conn() as c:
+        rows = c.execute("SELECT device_token, open_reviews FROM la_activities WHERE camera=?", (camera,)).fetchall()
+        for row in rows:
+            c.execute("UPDATE la_activities SET open_reviews=?, ending_at=NULL, last_alert=MAX(last_alert, ?) "
+                      "WHERE device_token=? AND camera=?",
+                      (_add_review(row["open_reviews"], review_id), when, row["device_token"], camera))
+        return len(rows)
+
+
+def la_camera_review_closed(camera: str, review_id: str, end_at: int) -> int:
+    """A review on this camera finished (its final). Activities whose last open review that was are
+    set to end at `end_at`. Returns how many were set to end."""
+    ending = 0
+    with _conn() as c:
+        rows = c.execute("SELECT device_token, open_reviews FROM la_activities WHERE camera=?", (camera,)).fetchall()
+        for row in rows:
+            reviews = _reviews(row["open_reviews"])
+            if review_id not in reviews:
+                continue
+            reviews.remove(review_id)
+            if reviews:
+                c.execute("UPDATE la_activities SET open_reviews=? WHERE device_token=? AND camera=?",
+                          (json.dumps(reviews), row["device_token"], camera))
+            else:
+                c.execute("UPDATE la_activities SET open_reviews='[]', ending_at=? WHERE device_token=? AND camera=?",
+                          (end_at, row["device_token"], camera))
+                ending += 1
+    return ending
+
+
+def la_due_activities(now: int, oldest_alert: int) -> list[sqlite3.Row]:
+    """Activities to end now: everyone left (ending_at passed), or the backstop, quiet too long."""
+    with _conn() as c:
+        return c.execute("SELECT * FROM la_activities WHERE (ending_at IS NOT NULL AND ending_at <= ?) "
+                         "OR last_alert <= ?", (now, oldest_alert)).fetchall()
 
 
 def la_quiet_activities(last_alert_before: int) -> list[sqlite3.Row]:
