@@ -191,4 +191,38 @@ arrive(w, "t9", FD, PARK_FD, sub="Sams_Truck")
 w.run(30)
 check("vehicle_alerts off → nothing", not kinds(w))
 
+# ---- 2026-12-02: a plateless car driving OUT across a home vehicle's spot is not that vehicle ----
+w = World(known=KNOWN)
+arrive(w, "h1", FD, PARK_FD, sub="Sams_Truck")
+w.tick(700)
+n0 = len(kinds(w))
+GARAGE_FD = [900, 500, 1500, 720]
+t = w.clock()
+w.send("new", **obj("g1", FD, "car", t, GARAGE_FD, entered=["driveway"], current=["driveway"], moves=1))
+w.tick(3)
+w.send("update", **obj("g1", FD, "car", t, PARK_FD, entered=["driveway"], current=["driveway"], moves=2))
+w.tick(3)
+w.send("update", **obj("g1", FD, "car", t, STREET_FD, entered=["driveway", "street"], current=["street"], moves=3))
+w.tick(3)
+w.send("end", **obj("g1", FD, "car", t, STREET_FD, entered=["driveway", "street"], current=["street"], moves=4, end=w.clock()))
+w.run(90)
+check("a moving plateless car crossing the truck's spot is not adopted as the truck", w.sa.adopted.get("g1") is None)
+check("…so nobody is announced as leaving", len(kinds(w)) == n0
+      and vehicles_state(w)["vehicles"]["Sams_Truck"]["status"] == "home")
+
+# ---- a vehicle listed home whose spot another plated vehicle now parks in is corrected quietly ----
+w = World(known=KNOWN)
+arrive(w, "s1", FD, PARK_FD, sub="Sams_Truck")
+w.tick(700)
+w.send("end", **obj("s1", FD, "car", w.clock() - 700, PARK_FD, sub="Sams_Truck", entered=["street", "driveway"],
+                    current=["driveway"], stationary=True, moves=2, end=w.clock()))
+w.tick(3600)
+n0 = len(kinds(w))
+arrive(w, "j1", FD, PARK_FD, sub="Jos_Jeep")
+w.tick(5)
+st = vehicles_state(w)["vehicles"]
+check("the Jeep parked in the truck's spot: the truck is away, quietly",
+      st["Sams_Truck"]["status"] == "away" and st["Jos_Jeep"]["status"] == "home"
+      and [p["title"] for p in kinds(w)[n0:]] == [kinds(w)[-1]["title"]] and "Jo's Jeep arrived home" in kinds(w)[-1]["title"])
+
 finish()

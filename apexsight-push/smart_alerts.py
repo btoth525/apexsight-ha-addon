@@ -74,6 +74,8 @@ _STALE_TRACK_S = 10 * 60
 _CROSS_CAM_S = 90
 # A re-started track parked in a known vehicle's spot.
 _SPOT_IOU = 0.3
+# A plateless track must sit this squarely on a home vehicle's spot, parked, to be taken for it.
+_SPOT_PARKED_IOU = 0.5
 # A carrier seen within this window lowers the arming dwell for a package (a delivery just happened).
 _CARRIER_WINDOW_S = 15 * 60
 _CARRIER_DWELL_S = 10.0
@@ -684,12 +686,19 @@ class SmartAlerts:
                     and self._arrived_from_outside(other) == self._arrived_from_outside(o)):
                 self.adopted[o.id] = name
                 return name
-        if o.box and o.entered and not self._arrived_from_outside(o):
+        # A track with no plate that is PARKED in a home vehicle's own spot is that vehicle (its
+        # track re-started). Parked, not passing: a car driving out of the garage crosses every spot
+        # on its way to the street, and on 2026-12-02 Taylor's Jeep leaving was announced as
+        # "Grandma's Tesla left" because its moving box overlapped the Tesla's remembered spot.
+        if o.box and o.entered and o.stationary and not self._arrived_from_outside(o):
+            best, best_iou = None, _SPOT_PARKED_IOU
             for name, v in self.vehicles.items():
                 spot = (v.get("spots") or {}).get(o.camera)
-                if v.get("status") == "home" and spot and iou(spot, o.box) >= _SPOT_IOU:
-                    self.adopted[o.id] = name
-                    return name
+                if v.get("status") == "home" and spot and iou(spot, o.box) >= best_iou:
+                    best, best_iou = name, iou(spot, o.box)
+            if best:
+                self.adopted[o.id] = best
+                return best
         return None
 
     def _vehicle_event(self, o: Obj, msg_type: str, now: float) -> None:
@@ -711,6 +720,18 @@ class SmartAlerts:
         if parked:
             if o.stationary and o.box:
                 v.setdefault("spots", {})[o.camera] = [round(x, 4) for x in o.box]
+                if o.sub_label == name:
+                    # Its plate was read, parked right here: any OTHER vehicle still listed as home
+                    # in this very spot left without being seen go (the Tesla sat "home" for a day
+                    # after it drove off). Correct it quietly; its next plate read announces it.
+                    for other, ov in self.vehicles.items():
+                        ospot = (ov.get("spots") or {}).get(o.camera)
+                        if (other != name and ov.get("status") == "home" and ospot
+                                and iou(ospot, o.box) >= _SPOT_PARKED_IOU):
+                            self.depart_pending.pop(other, None)
+                            ov.update({"status": "away", "since": now, "changed": self.clock()})
+                            self._outbox.append(("vehicle_save", {}))
+                            self.log(f"[smart] {other}: {name} is parked in its spot; marked away (silent)")
             pend = self.depart_pending.get(name)
             if pend and o.stationary and now > pend["at"]:
                 self.log(f"[smart] {name}: still parked on {o.camera}; departure cancelled")

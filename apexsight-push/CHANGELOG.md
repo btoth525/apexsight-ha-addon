@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.43.1
+
+- **A car driving out is no longer named after a parked one.** A track with no plate took a home
+  vehicle's name as soon as its box overlapped that vehicle's remembered spot, moving or not. On
+  2026-12-02 Taylor's Jeep left and the phones got "Grandma's Tesla left". It now has to be parked in
+  the spot (stationary, half the spot or more) to be taken for that vehicle.
+- **A vehicle that left unseen stops being "home".** When a plated vehicle parks in the spot another one
+  is still listed in, the other is marked away quietly (the Tesla had been "home" for a day after it left).
+
 ## 1.43.0
 
 - **Per-phone keys.** One pairing code, built into the app, was the only thing between the internet and
