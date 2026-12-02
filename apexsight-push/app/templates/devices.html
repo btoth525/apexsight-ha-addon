@@ -10,14 +10,26 @@
 <div class="card">
   <h2>Pairing code <span class="codechip">{{ code }}</span></h2>
   <table>
-    <thead><tr><th>Device token</th><th>Env</th><th>Platform</th><th></th></tr></thead>
+    <thead><tr><th>Phone</th><th>Device token</th><th>Its own key</th><th></th></tr></thead>
     <tbody>
     {% for r in rows %}
       <tr>
-        <td class="mono">{{ r['device_token'][:16] }}…{{ r['device_token'][-8:] }}</td>
-        <td>{{ r['environment'] }}</td>
-        <td>{{ r['platform'] or 'ios' }}</td>
+        <td>{{ r['device_name'] or 'iPhone' }}{% if not r['approved'] %} <strong>· waiting for approval</strong>{% endif %}</td>
+        <td class="mono">{{ r['device_token'][:8] }}…{{ r['device_token'][-6:] }}</td>
+        <td>{% set k = keys.get(r['device_token']) %}{% if k %}Yes{% if k['last_used'] %} · used {{ ((now - k['last_used']) // 60) }} min ago{% else %} · not used yet{% endif %}{% else %}<span class="muted">Not yet (old app build)</span>{% endif %}</td>
         <td>
+          {% if not r['approved'] %}
+          <form method="post" action="/admin/devices/approve" style="display:inline">
+            <input type="hidden" name="device_token" value="{{ r['device_token'] }}" />
+            <button type="submit" class="small">Approve</button>
+          </form>
+          {% endif %}
+          {% if k %}
+          <form method="post" action="/admin/devices/reset-key" style="display:inline" onsubmit="return confirm('Reset this phone\'s key? It gets a new one the next time the app opens.')">
+            <input type="hidden" name="device_token" value="{{ r['device_token'] }}" />
+            <button type="submit" class="small">Reset key</button>
+          </form>
+          {% endif %}
           <form method="post" action="/admin/devices/delete" onsubmit="return confirm('Remove this device?')">
             <input type="hidden" name="device_token" value="{{ r['device_token'] }}" />
             <button type="submit" class="danger small">Remove</button>
@@ -29,4 +41,17 @@
   </table>
 </div>
 {% endfor %}
+
+<div class="card">
+  <h2>Per-phone keys</h2>
+  <p class="muted">Each phone has its own key. Requiring it is <strong>{{ 'ON' if require_key else 'OFF' }}</strong>
+  (add-on option <span class="mono">require_device_key</span>). Turn it on once every phone above shows a key in use and
+  nothing below is recent: after that the pairing code alone opens nothing, and a new phone waits here for approval.</p>
+  {% if keyless %}
+  <table>
+    <thead><tr><th>Calls arriving without a key</th><th>Count</th><th>Last</th></tr></thead>
+    <tbody>{% for path, n, ago in keyless %}<tr><td class="mono">{{ path }}</td><td>{{ n }}</td><td>{{ ago // 60 }} min ago</td></tr>{% endfor %}</tbody>
+  </table>
+  {% else %}<p class="muted">No calls without a key since the relay started.</p>{% endif %}
+</div>
 {% endblock %}

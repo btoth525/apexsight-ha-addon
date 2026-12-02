@@ -137,6 +137,18 @@ def init() -> None:
             c.execute("ALTER TABLE push_log ADD COLUMN state TEXT NOT NULL DEFAULT 'sent'")
         except sqlite3.OperationalError:
             pass
+        # Per-phone keys (1.43.0): a phone's own secret (only its hash is kept), and whether a newly
+        # registered phone has been let into the household.
+        c.execute("""CREATE TABLE IF NOT EXISTS device_keys (
+            device_token TEXT PRIMARY KEY,
+            key_hash     TEXT NOT NULL UNIQUE,
+            created_at   INTEGER NOT NULL,
+            last_used    INTEGER NOT NULL DEFAULT 0
+        )""")
+        try:
+            c.execute("ALTER TABLE devices ADD COLUMN approved INTEGER NOT NULL DEFAULT 1")
+        except sqlite3.OperationalError:
+            pass
         # la_activities presence (1.37.0): the camera's reviews still open on this activity (JSON
         # list) and, once the last one closed, when to end it.
         for column in ("open_reviews TEXT", "ending_at INTEGER"):
@@ -242,6 +254,7 @@ def device_name_for(device_token: str) -> str:
 def delete_device(device_token: str) -> None:
     with _conn() as c:
         c.execute("DELETE FROM devices WHERE device_token = ?", (device_token,))
+        c.execute("DELETE FROM device_keys WHERE device_token = ?", (device_token,))
 
 
 def delete_device_if_unchanged(device_token: str, expected_updated_at) -> None:
@@ -257,18 +270,76 @@ def delete_device_if_unchanged(device_token: str, expected_updated_at) -> None:
 
 
 def devices_for(pairing_code: str) -> list[sqlite3.Row]:
+    """The household's phones that alerts go to: a phone waiting to be approved gets nothing."""
     with _conn() as c:
         return c.execute(
             "SELECT device_token, environment, platform, updated_at FROM devices "
-            "WHERE pairing_code = ?",
+            "WHERE pairing_code = ? AND approved = 1",
             (pairing_code,),
         ).fetchall()
+
+
+# ---- per-phone keys (1.43.0) -----------------------------------------------------------------
+
+def device_known(device_token: str) -> Optional[sqlite3.Row]:
+    with _conn() as c:
+        return c.execute("SELECT device_token, pairing_code, approved FROM devices WHERE device_token = ?",
+                         (device_token,)).fetchone()
+
+
+def set_device_approved(device_token: str, approved: bool) -> None:
+    with _conn() as c:
+        c.execute("UPDATE devices SET approved = ? WHERE device_token = ?", (1 if approved else 0, device_token))
+
+
+def key_hash_for(device_token: str) -> Optional[str]:
+    with _conn() as c:
+        row = c.execute("SELECT key_hash FROM device_keys WHERE device_token = ?", (device_token,)).fetchone()
+        return row["key_hash"] if row else None
+
+
+def set_device_key(device_token: str, key_hash: str) -> None:
+    with _conn() as c:
+        c.execute("INSERT INTO device_keys(device_token, key_hash, created_at, last_used) VALUES (?,?,?,0) "
+                  "ON CONFLICT(device_token) DO UPDATE SET key_hash=excluded.key_hash, created_at=excluded.created_at",
+                  (device_token, key_hash, int(time.time())))
+
+
+def device_for_key(key_hash: str) -> Optional[str]:
+    """The approved phone a key belongs to (and note that it was used), or None."""
+    with _conn() as c:
+        row = c.execute("SELECT k.device_token, k.last_used FROM device_keys k JOIN devices d "
+                        "ON d.device_token = k.device_token WHERE k.key_hash = ? AND d.approved = 1",
+                        (key_hash,)).fetchone()
+        if row is None:
+            return None
+        now = int(time.time())
+        if now - int(row["last_used"]) > 300:
+            c.execute("UPDATE device_keys SET last_used = ? WHERE device_token = ?", (now, row["device_token"]))
+        return row["device_token"]
+
+
+def move_device_key(old_token: str, new_token: str) -> None:
+    """A phone's push token changed (iOS rotates them): its key follows it."""
+    with _conn() as c:
+        c.execute("DELETE FROM device_keys WHERE device_token = ?", (new_token,))
+        c.execute("UPDATE device_keys SET device_token = ? WHERE device_token = ?", (new_token, old_token))
+
+
+def delete_device_key(device_token: str) -> None:
+    with _conn() as c:
+        c.execute("DELETE FROM device_keys WHERE device_token = ?", (device_token,))
+
+
+def device_key_rows() -> dict:
+    with _conn() as c:
+        return {r["device_token"]: r for r in c.execute("SELECT * FROM device_keys").fetchall()}
 
 
 def all_devices() -> list[sqlite3.Row]:
     with _conn() as c:
         return c.execute(
-            "SELECT device_token, pairing_code, environment, platform, device_name, updated_at "
+            "SELECT device_token, pairing_code, environment, platform, device_name, updated_at, approved "
             "FROM devices ORDER BY updated_at DESC"
         ).fetchall()
 

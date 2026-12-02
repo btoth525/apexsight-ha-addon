@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.43.0
+
+- **Per-phone keys.** One pairing code, built into the app, was the only thing between the internet and
+  the siren, the door speaker, disarm and snooze. Each phone now gets its own key
+  (`POST /v1/device/enroll`, once; rotated only by presenting the current one), kept in the phone's
+  Keychain, sent as `X-Device-Key`, stored here as a hash, and resettable or removable per phone on the
+  admin Devices page. A phone whose push token changes keeps its key (it presents it on register).
+- **`require_device_key`** (add-on option, default off). Off: nothing changes for callers, and calls that
+  arrive without a key are counted on the Devices page. On: every `/v1` call from outside needs a valid
+  key (the same-machine bridge is exempt), and a phone registering for the first time waits for
+  Approve on the Devices page and gets no alerts until then.
+
 ## 1.42.0
 
 - **System health watchdog.** A security system that breaks goes quiet, which looks like a calm day.

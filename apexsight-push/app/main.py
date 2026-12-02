@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import tempfile
 import time
@@ -374,6 +375,51 @@ def _reject_internal_host(url: str) -> None:
             raise HTTPException(status_code=400, detail="url resolves to a private address")
 
 
+# ---- Per-phone keys (1.43.0) ---------------------------------------------------------------------
+# One pairing code, built into the app, used to be the only thing between the internet and the
+# siren, the door speaker, disarm and snooze. Each phone now also has its OWN key: issued once
+# (`/v1/device/enroll`), kept in that phone's Keychain, sent as `X-Device-Key` on every call, stored
+# here only as a hash, and revocable per phone from the admin page.
+#
+# REQUIRE_DEVICE_KEY (add-on option, default off) is the switch: off, calls without a key still work
+# and are counted (the admin page shows them), so it can be turned on only once every phone sends
+# one. On, every /v1 call from outside needs a valid key, and a phone that registers for the first
+# time waits for approval on the admin page before it gets any alert.
+REQUIRE_DEVICE_KEY = os.environ.get("REQUIRE_DEVICE_KEY", "").strip().lower() in ("1", "true", "yes", "on")
+# Reachable without a key: joining, and the admin pages (their own login).
+_KEYLESS_PATHS = {"/v1/register", "/v1/device/enroll"}
+_keyless_calls: dict = {}       # path -> [count, last seen]: who still calls without a key
+
+
+def _key_hash(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+def _device_from_key(request: Request) -> Optional[str]:
+    key = (request.headers.get("x-device-key") or "").strip()
+    if len(key) < 32:
+        return None
+    try:
+        return db.device_for_key(_key_hash(key))
+    except Exception:  # noqa: BLE001 — a DB hiccup must not turn into a lockout while keys are optional
+        return None
+
+
+@app.middleware("http")
+async def device_key_gate(request: Request, call_next):
+    path = request.url.path
+    if path.startswith("/v1/") and not _is_inhouse_bridge(request):
+        device = _device_from_key(request)
+        request.state.device_token = device
+        if device is None and path not in _KEYLESS_PATHS:
+            if REQUIRE_DEVICE_KEY:
+                return JSONResponse(status_code=401, content={"detail": "device key required"})
+            entry = _keyless_calls.setdefault(path if len(_keyless_calls) < 200 else "(other)", [0, 0.0])
+            entry[0] += 1
+            entry[1] = time.time()
+    return await call_next(request)
+
+
 def rate_limit(request: Request) -> None:
     # Never throttle the in-house bridge — it must always deliver.
     if _is_inhouse_bridge(request):
@@ -613,15 +659,57 @@ def root() -> RedirectResponse:
 
 
 @app.post("/v1/register")
-def register(body: RegisterIn, _: None = Depends(rate_limit)) -> dict:
+def register(request: Request, body: RegisterIn, _: None = Depends(rate_limit)) -> dict:
     if not _is_household(body.pairing_code):
         raise HTTPException(status_code=403, detail="bad pairing code")
     env = body.environment if body.environment in ("production", "sandbox") else "production"
+    known = db.device_known(body.device_token)
+    # A phone whose push token changed (iOS rotates them) proves itself with its key: the key, and
+    # its place in the household, move to the new token.
+    holder = getattr(request.state, "device_token", None)
     db.upsert_device(
         body.device_token, _canonical_code(body.pairing_code), env, body.platform,
         device_name=(body.device_name or "").strip()[:64],
     )
-    return {"ok": True, "pairing_code": _canonical_code(body.pairing_code)}
+    approved = True
+    if known is None:
+        if holder and holder != body.device_token:
+            db.move_device_key(holder, body.device_token)
+            db.delete_device(holder)
+        elif REQUIRE_DEVICE_KEY:
+            # A phone nobody has seen before: it waits, and gets nothing, until it is approved.
+            db.set_device_approved(body.device_token, False)
+            approved = False
+            print(f"[keys] new phone {body.device_token[:8]}… ({(body.device_name or '').strip()[:32]!r}) "
+                  "is waiting for approval on the admin page", flush=True)
+    elif not known["approved"]:
+        approved = False
+    return {"ok": True, "pairing_code": _canonical_code(body.pairing_code), "approved": approved}
+
+
+class EnrollIn(BaseModel):
+    pairing_code: str = Field(min_length=4, max_length=64)
+    device_token: str = Field(min_length=32, max_length=200)
+
+
+@app.post("/v1/device/enroll")
+def device_enroll(request: Request, body: EnrollIn, _: None = Depends(rate_limit)) -> dict:
+    """Issue this phone its own key. Once: a phone that already has one must present it to get a new
+    one (so the pairing code plus a phone's push token is not enough to take its key over). A lost
+    key is reset from the admin page."""
+    if not _is_household(body.pairing_code):
+        raise HTTPException(status_code=403, detail="bad pairing code")
+    known = db.device_known(body.device_token)
+    if known is None:
+        raise HTTPException(status_code=404, detail="device not registered")
+    if not known["approved"]:
+        raise HTTPException(status_code=403, detail="waiting for approval")
+    if db.key_hash_for(body.device_token) and getattr(request.state, "device_token", None) != body.device_token:
+        raise HTTPException(status_code=409, detail="already enrolled")
+    key = secrets.token_hex(32)
+    db.set_device_key(body.device_token, _key_hash(key))
+    print(f"[keys] {body.device_token[:8]}… has its own key now", flush=True)
+    return {"ok": True, "device_key": key}
 
 
 @app.post("/v1/unregister")

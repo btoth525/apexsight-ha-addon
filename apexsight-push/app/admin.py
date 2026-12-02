@@ -190,9 +190,30 @@ def devices(request: Request):
     grouped: dict[str, list] = {}
     for r in rows:
         grouped.setdefault(r["pairing_code"], []).append(r)
+    from . import main as relay     # the keyless-call counters live with the middleware
+    keyless = sorted(((path, n, int(time.time() - seen)) for path, (n, seen) in relay._keyless_calls.items()),
+                     key=lambda row: row[2])
     return _templates.TemplateResponse(
-        "devices.html", {"request": request, "grouped": grouped, "flash": request.session.pop("flash", None)}
+        "devices.html", {"request": request, "grouped": grouped, "flash": request.session.pop("flash", None),
+                         "keys": db.device_key_rows(), "now": int(time.time()), "keyless": keyless[:12],
+                         "require_key": relay.REQUIRE_DEVICE_KEY}
     )
+
+
+@router.post("/devices/approve")
+def approve_device(request: Request, device_token: str = Form(...)):
+    _require(request)
+    db.set_device_approved(device_token, True)
+    request.session["flash"] = "Phone approved. It gets its key the next time the app opens."
+    return RedirectResponse(url="/admin/devices", status_code=303)
+
+
+@router.post("/devices/reset-key")
+def reset_device_key(request: Request, device_token: str = Form(...)):
+    _require(request)
+    db.delete_device_key(device_token)
+    request.session["flash"] = "Key reset. The phone gets a new one the next time the app opens."
+    return RedirectResponse(url="/admin/devices", status_code=303)
 
 
 @router.post("/devices/delete")

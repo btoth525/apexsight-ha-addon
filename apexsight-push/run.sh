@@ -21,6 +21,8 @@ export RELAY_URL="http://127.0.0.1:3421"
 export PAIRING_CODE="$(bashio::config 'pairing_code')"
 # Retired codes still accepted (as aliases of pairing_code) while phones update. Comma-separated.
 export LEGACY_PAIRING_CODES="$(bashio::config 'legacy_pairing_codes')"
+# Per-phone keys (1.43.0): on = every /v1 call from outside needs the phone's own key.
+if bashio::config.true 'require_device_key'; then export REQUIRE_DEVICE_KEY=true; fi
 # Driveway deterrent HA webhook IDs — secrets, so they live in the options, not the repo.
 export WEBHOOK_COP_LIGHTS="$(bashio::config 'webhook_cop_lights')"
 export WEBHOOK_SIREN="$(bashio::config 'webhook_siren')"

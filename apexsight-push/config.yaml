@@ -1,5 +1,5 @@
 name: ApexSight Push
-version: "1.42.0"
+version: "1.43.0"
 slug: apexsight_push
 description: All-in-one APNs relay (web GUI) + Frigate alert bridge for instant iOS notifications.
 url: https://github.com/btoth525/apexsight-ha-addon/tree/main/apexsight-push
@@ -58,6 +58,7 @@ options:
   vehicle_home_zones: "driveway"
   vehicle_depart_confirm_seconds: 60
   smart_linger_alerts: true
+  require_device_key: false
   linger_person_seconds: 90
   linger_car_seconds: 300
   linger_zones: "doorbell:side_walk,doorbell:porch,Front_Driveway:driveway:car"
@@ -99,6 +100,7 @@ schema:
   vehicle_home_zones: str?
   vehicle_depart_confirm_seconds: int(0,1800)?
   smart_linger_alerts: bool?
+  require_device_key: bool?
   linger_person_seconds: int(15,3600)?
   linger_car_seconds: int(30,7200)?
   linger_zones: str?
