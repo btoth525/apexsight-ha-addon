@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.42.0
+
+- **System health watchdog.** A security system that breaks goes quiet, which looks like a calm day.
+  Every minute the bridge checks that Frigate answers, every camera is delivering frames and the alert
+  feed (MQTT) is connected. A camera down 5 minutes, or Frigate / the feed down 3 minutes, pushes one
+  time-sensitive alert to every phone (cameras that drop together share one message), a reminder
+  every 6 hours while it lasts, and an all-clear with how long it was out. Logic in `health.py`.
+
 ## 1.41.0
 
 - **The app's Alert Cooldown now applies to pushes.** The relay never had one, so the setting only

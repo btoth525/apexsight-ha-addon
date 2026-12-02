@@ -33,6 +33,7 @@ import requests
 
 # Package pickup / vehicle home-away / lingering (1.31.0). A sibling module: the Dockerfile copies it
 # next to /bridge.py, which is on sys.path[0] for `python3 /bridge.py`.
+import health
 import smart_alerts
 
 RELAY_URL = os.environ.get("RELAY_URL", "").rstrip("/")
@@ -1686,6 +1687,39 @@ def _smart_ticker() -> None:
         time.sleep(5)
 
 
+def _health_ticker(client) -> None:
+    """Every minute: is Frigate answering, is every camera delivering frames, is the alert feed
+    connected? `health.HealthWatch` decides what is worth telling the phones (1.42.0)."""
+    watch = health.HealthWatch()
+    time.sleep(120)     # let a fresh start settle before judging anything
+    while True:
+        try:
+            cameras = None
+            frigate_ok = False
+            if FRIGATE_API_URL:
+                try:
+                    r = requests.get(f"{FRIGATE_API_URL}/api/stats", timeout=8)
+                    if r.status_code == 200:
+                        frigate_ok = True
+                        cameras = {name: (c or {}).get("camera_fps", 0)
+                                   for name, c in (r.json().get("cameras") or {}).items()}
+                except Exception:  # noqa: BLE001
+                    frigate_ok = False
+            else:
+                frigate_ok = True   # no LAN API configured: nothing to judge
+            for message in watch.feed(time.time(), frigate_ok, cameras, client.is_connected()):
+                log(f"health: {message['title']} — {message['body']}")
+                _post_smart({"pairing_code": PAIRING_CODE, "title": message["title"], "body": message["body"],
+                             "camera": "", "review_id": "", "kind": "system_health",
+                             # Unique per push: the relay sends a given collapse id to a phone only once, and
+                             # a reminder or a second outage must still arrive.
+                             "collapse_id": f"health-{int(time.time())}-{message['key']}"[:64],
+                             "time_sensitive": True})
+        except Exception as exc:  # noqa: BLE001
+            log("health: check failed:", exc)
+        time.sleep(60)
+
+
 def main():
     if not RELAY_URL or not PAIRING_CODE:
         log("FATAL: relay_url and pairing_code are required in the addon options.")
@@ -1713,6 +1747,7 @@ def main():
     o = _smart().opts
     log(f"smart alerts: package={o.package_alerts} vehicles={o.vehicle_alerts} linger={o.linger_alerts}")
     threading.Thread(target=_smart_ticker, daemon=True).start()
+    threading.Thread(target=_health_ticker, args=(client,), daemon=True, name="health").start()
 
     while True:
         try:
