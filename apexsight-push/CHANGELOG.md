@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.39.2
+
+- **A long visit under one review really stays up.** One review sends one alert, so nothing moved
+  `last_alert` and the 20-minute backstop still ended its card mid-visit. While a review is open the
+  backstop is an hour (`OPEN_CAP`), and the card keeps being refreshed until then, at priority 10.
+
 ## 1.39.1
 
 Audit fixes for the visit Live Activity:

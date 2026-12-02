@@ -346,6 +346,20 @@ with TestClient(m.app) as c:
     asyncio.run(liveactivity.sweep_once(now=t1 + 5))
     check("...once, not every sweep", not [p for p in sent if p[1]["aps"]["event"] == "update"])
 
+    # One long review: no new alert for 25 minutes, the review still open. Still up, still refreshed.
+    st1 = json.loads(db.la_activity_for(DEV, V)["state"]); st1["_pushed"] = t1 - liveactivity.REFRESH - 1
+    db.la_set_state(DEV, V, json.dumps(st1))
+    sent.clear()
+    later = t1 + 25 * 60
+    closed = asyncio.run(liveactivity.sweep_once(now=later))
+    check("a single review open 25 min: the card isn't ended by the 20-min backstop", closed == 0
+          and db.la_activity_for(DEV, V) is not None)
+    check("...and it's refreshed, at priority 10", any(p[1]["aps"]["event"] == "update" and p[2] == 10 for p in sent))
+    check("an hour with the review still open and no word: ended", asyncio.run(liveactivity.sweep_once(
+          now=t1 + liveactivity.OPEN_CAP + 1)) == 1)
+    alert(["person"], review="long1")
+    report(ACT)
+
     # --- an end that keeps failing is given up on; a dead channel is forgotten
     liveactivity.on_review_final("doorbell", "long1", now=t1)
     reply[ACT] = (False, "500 InternalServerError")

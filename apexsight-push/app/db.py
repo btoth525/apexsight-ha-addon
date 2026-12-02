@@ -592,11 +592,16 @@ def la_set_state(device_token: str, camera: str, state: str) -> None:
         c.execute("UPDATE la_activities SET state=? WHERE device_token=? AND camera=?", (state, device_token, camera))
 
 
-def la_due_activities(now: int, oldest_alert: int) -> list[sqlite3.Row]:
-    """Activities to end now: everyone left (ending_at passed), or the backstop, quiet too long."""
+def la_due_activities(now: int, oldest_alert: int, oldest_open: Optional[int] = None) -> list[sqlite3.Row]:
+    """Activities to end now: everyone left (ending_at passed), or the backstop: quiet since
+    `oldest_alert` with nothing open, or since `oldest_open` even with a review still open (a final
+    that never came)."""
+    oldest_open = oldest_alert if oldest_open is None else oldest_open
     with _conn() as c:
-        return c.execute("SELECT * FROM la_activities WHERE (ending_at IS NOT NULL AND ending_at <= ?) "
-                         "OR last_alert <= ?", (now, oldest_alert)).fetchall()
+        return c.execute(
+            "SELECT * FROM la_activities WHERE (ending_at IS NOT NULL AND ending_at <= ?) "
+            "OR (last_alert <= ? AND (open_reviews IS NULL OR open_reviews IN ('', '[]'))) "
+            "OR last_alert <= ?", (now, oldest_alert, oldest_open)).fetchall()
 
 
 def la_quiet_activities(last_alert_before: int) -> list[sqlite3.Row]:

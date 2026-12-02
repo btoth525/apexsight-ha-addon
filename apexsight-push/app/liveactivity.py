@@ -34,7 +34,8 @@ from . import apns, db
 
 GRACE = 15                         # after everyone left: a moment for them to come straight back
 GOODBYE = 12                       # how long the goodbye stays on the Lock Screen
-CAP = 1200                         # backstop: ended this long after the last alert, final or not
+CAP = 1200                         # backstop: ended this long after the last alert when no review is open
+OPEN_CAP = 3600                    # ...and this long when one still is (one long review sends no new alerts)
 TOKEN_WAIT = 180                   # an activity whose token never came is given up on this long after it's due
 REFRESH = CAP - 300                # an unchanged card is still re-pushed this often, so it never goes stale while someone's there
 SWEEP_EVERY = 10
@@ -398,19 +399,24 @@ async def sweep_once(now: Optional[int] = None) -> int:
     going stale. Returns how many rows were closed."""
     now = int(now if now is not None else time.time())
     closed = 0
-    for listed in db.la_due_activities(now, now - CAP):
+    for listed in db.la_due_activities(now, now - CAP, now - OPEN_CAP):
         device, key = listed["device_token"], listed["camera"]
         async with _lock(device):
             row = db.la_activity_for(device, key)
             if row is None:
                 continue
-            due = int(row["ending_at"]) if row["ending_at"] is not None else int(row["last_alert"]) + CAP
+            due = int(row["ending_at"]) if row["ending_at"] is not None else int(row["last_alert"]) + _cap(row)
             if now < due:
                 continue            # someone came back while this sweep was busy
             if await _end(row, now, due):
                 closed += 1
     await _refresh_long_visits(now)
     return closed
+
+
+def _cap(row) -> int:
+    """How long a card may go without an alert: longer while one of its reviews is still open."""
+    return OPEN_CAP if db._reviews(row["open_reviews"]) else CAP
 
 
 async def _end(row, now: int, due: int) -> bool:
@@ -443,7 +449,7 @@ async def _end(row, now: int, due: int) -> bool:
             print(f"[liveactivity] {device[:8]}… {key}: end failed {detail}, retrying ({fails})", flush=True)
             return False        # transient: try again next sweep
         print(f"[liveactivity] {device[:8]}… {key}: end failed {fails} times ({detail}); giving up", flush=True)
-    why = "everyone left" if row["ending_at"] is not None else f"no final in {CAP // 60} min"
+    why = "everyone left" if row["ending_at"] is not None else f"no final in {_cap(row) // 60} min"
     print(f"[liveactivity] {device[:8]}… {key}: ended ({why}: {state.get('title', '')})" if ok
           else f"[liveactivity] {device[:8]}… {key}: not ended ({detail})", flush=True)
     db.delete_la_activity(device, key)
@@ -460,12 +466,14 @@ async def _refresh_long_visits(now: int) -> None:
             if row is None or not row["activity_token"] or row["ending_at"] is not None:
                 continue
             state = _load(row["state"])
-            if not state.get("_pushed") or now - int(state["_pushed"]) < REFRESH or now - int(row["last_alert"]) >= CAP:
+            if not state.get("_pushed") or now - int(state["_pushed"]) < REFRESH or now - int(row["last_alert"]) >= _cap(row):
                 continue
             state["lastSeen"] = float(int(row["last_alert"]))
             payload = {"aps": {"timestamp": now, "event": "update", "content-state": _public(state),
                                "stale-date": now + CAP}, }
-            ok, _ = await apns.send_liveactivity(row["activity_token"], row["environment"], payload, priority=5)
+            # Priority 10: at 5 iOS may sit on it, and a card left stale gets ended by the phone. One
+            # push per 15 min is nothing against the budget.
+            ok, _ = await apns.send_liveactivity(row["activity_token"], row["environment"], payload, priority=10)
             if ok:
                 latest = db.la_activity_for(device, VISIT)
                 if latest is not None:
