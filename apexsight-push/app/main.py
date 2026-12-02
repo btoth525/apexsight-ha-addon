@@ -610,6 +610,7 @@ class LiveActivityTokenIn(BaseModel):
     camera: str = Field(min_length=1, max_length=64)
     activity_token: str = Field(default="", max_length=400)  # empty = that activity ended on the phone
     ended_token: str = Field(default="", max_length=400)     # with an empty one: the token of the one that ended
+    ended_visit: float = 0.0                                  # ...and its visit's `arrived` (app build 310+)
     environment: str = "production"
 
 
@@ -657,12 +658,30 @@ def liveactivity_activity(body: LiveActivityTokenIn, _: None = Depends(rate_limi
     # An activity ended on the phone. Forget the row only if it is that activity's: a newer one may
     # have started since (the phone reports the end a little after the fact).
     ended = _hex_token(body.ended_token)
+    try:
+        arrived = float(json.loads(row["state"] or "{}").get("arrived") or 0) if row is not None else 0.0
+    except (ValueError, TypeError):
+        arrived = 0.0
     if row is None:
         pass
-    elif ended and row["activity_token"] and row["activity_token"] != ended:
-        print(f"[liveactivity] {who}: an older activity ended; the current one stays", flush=True)
-    elif not ended and int(time.time()) - int(row["last_alert"]) < 30 and row["ending_at"] is None:
-        print(f"[liveactivity] {who}: an activity ended just after a fresh alert; keeping the row", flush=True)
+    elif body.ended_visit:
+        # The app says WHICH visit's card ended (its arrival time): only that one is forgotten. A late
+        # report from the previous card no longer wipes the visit that started since.
+        if abs(arrived - body.ended_visit) > 1:
+            print(f"[liveactivity] {who}: an older visit's card ended; the current one stays", flush=True)
+            return {"ok": True}
+        db.delete_la_activity(body.device_token, key)
+        print(f"[liveactivity] {who}: ended on the phone", flush=True)
+    elif ended:
+        if row["activity_token"] != ended:
+            print(f"[liveactivity] {who}: an older activity ended; the current one stays", flush=True)
+            return {"ok": True}
+        db.delete_la_activity(body.device_token, key)
+        print(f"[liveactivity] {who}: ended on the phone", flush=True)
+    elif (not row["activity_token"] or str(row["activity_token"]).startswith(apns.CHANNEL_PREFIX)
+          or (int(time.time()) - int(row["last_alert"]) < 30 and row["ending_at"] is None)):
+        # An older app that can't say which card ended: never let it wipe a card it can't be sure of.
+        print(f"[liveactivity] {who}: a card ended, but not provably this one; keeping the row", flush=True)
     else:
         db.delete_la_activity(body.device_token, key)
         print(f"[liveactivity] {who}: ended on the phone", flush=True)

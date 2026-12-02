@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.39.1
+
+Audit fixes for the visit Live Activity:
+- **One card per visit, even when two cameras alert together.** A phone's card is changed by one thing
+  at a time (start, update, name, end, refresh); two simultaneous alerts started two cards.
+- **A late "ended" report can't wipe the current visit.** The app (build 310+) names the visit whose
+  card ended (`ended_visit`); with only a token, it must match; an older app's anonymous report never
+  deletes a channel card or one whose token hasn't arrived.
+- **Long visits stay fresh.** A visit that goes on under one review sends nothing new, so its card went
+  stale at 20 min and the phone ended it with someone still there; the sweeper now moves it on.
+- **Ends that keep failing stop after 30 tries**, and a broadcast channel APNs refuses is forgotten so
+  the next card falls back to a token.
+- `push_names` writes back only its own facts, so a presence or final during its push isn't undone.
+
 ## 1.39.0
 
 - **Live Activities on broadcast channels, when the app has the Broadcast capability.** Each phone

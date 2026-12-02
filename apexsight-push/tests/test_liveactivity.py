@@ -286,6 +286,86 @@ with TestClient(m.app) as c:
     db.set_config("la_broadcast", "")
     db.delete_la_activity(DEV, V)
 
+    # --- 1.39.1: one phone's card is changed by one thing at a time
+    db.delete_la_activity(DEV, V)
+    db.set_config("la_broadcast", "off")
+    gate = asyncio.Event()
+    starts = []
+
+    async def slow_send(token, environment, payload, priority=10):
+        if payload["aps"].get("event") == "start":
+            starts.append(payload)
+            await gate.wait()       # APNs is slow: the second camera's alert lands meanwhile
+        return (True, "ok")
+
+    async def two_cameras():
+        liveactivity.apns.send_liveactivity = slow_send
+        try:
+            a = asyncio.create_task(liveactivity.on_person_alert([DEV], "doorbell", "Doorbell", "t", "b", "c1", ["person"]))
+            b = asyncio.create_task(liveactivity.on_person_alert([DEV], "Front_Driveway", "Front Driveway", "t", "b", "c2", ["person"]))
+            await asyncio.sleep(0.05)
+            gate.set()
+            await asyncio.gather(a, b)
+        finally:
+            liveactivity.apns.send_liveactivity = fake_send
+    asyncio.run(two_cameras())
+    check("two cameras alerting together start ONE card", len(starts) == 1
+          and json.loads(db.la_activity_for(DEV, V)["state"]).get("cameras") == ["doorbell", "Front_Driveway"])
+
+    # --- ended reports name their visit
+    report(ACT, camera="doorbell")
+    arrived_now = json.loads(db.la_activity_for(DEV, V)["state"])["arrived"]
+    c.post("/v1/liveactivity/activity", json={"pairing_code": CODE, "device_token": DEV, "camera": "doorbell",
+                                              "activity_token": "", "ended_token": "", "ended_visit": arrived_now - 600})
+    check("the previous visit's card ending doesn't touch this visit", db.la_activity_for(DEV, V) is not None)
+    db.set_la_activity_token(DEV, V, None, "production") if False else None
+    c.post("/v1/liveactivity/activity", json={"pairing_code": CODE, "device_token": DEV, "camera": "doorbell",
+                                              "activity_token": "", "ended_visit": arrived_now})
+    check("this visit's card ending forgets it", db.la_activity_for(DEV, V) is None)
+    alert(["person"], review="c3")
+    db.set_la_activity_token(DEV, V, "channel:Q0gx", "production")
+    db.touch_la_activity(DEV, V, "production", int(_t.time()) - 120, db.la_activity_for(DEV, V)["state"], "c3")
+    report("")
+    check("an old app's anonymous end report never wipes a channel card", db.la_activity_for(DEV, V) is not None)
+    db.delete_la_activity(DEV, V)
+
+    # --- a long visit under one review: the card is kept fresh, not left to go stale
+    t1 = int(_t.time())
+    alert(["person"], review="long1")
+    report(ACT)
+    row = db.la_activity_for(DEV, V)
+    st0 = json.loads(row["state"]); st0["_pushed"] = t1 - liveactivity.REFRESH - 1
+    db.la_set_state(DEV, V, json.dumps(st0))
+    sent.clear()
+    asyncio.run(liveactivity.sweep_once(now=t1))
+    ups = [p for p in sent if p[1]["aps"]["event"] == "update"]
+    check("a card about to go stale with someone still there is moved on",
+          len(ups) == 1 and ups[0][1]["aps"]["stale-date"] >= t1 + liveactivity.CAP
+          and json.loads(db.la_activity_for(DEV, V)["state"])["_pushed"] == t1)
+    sent.clear()
+    asyncio.run(liveactivity.sweep_once(now=t1 + 5))
+    check("...once, not every sweep", not [p for p in sent if p[1]["aps"]["event"] == "update"])
+
+    # --- an end that keeps failing is given up on; a dead channel is forgotten
+    liveactivity.on_review_final("doorbell", "long1", now=t1)
+    reply[ACT] = (False, "500 InternalServerError")
+    for i in range(liveactivity.END_GIVE_UP - 1):
+        asyncio.run(liveactivity.sweep_once(now=t1 + liveactivity.GRACE + i))
+    check("29 failed ends: still trying", db.la_activity_for(DEV, V) is not None)
+    asyncio.run(liveactivity.sweep_once(now=t1 + liveactivity.GRACE + 40))
+    check("the 30th: given up", db.la_activity_for(DEV, V) is None)
+    del reply[ACT]
+    db.set_config("la_channel:production:" + DEV, "QkFE")
+    alert(["person"], review="ch1")
+    db.set_la_activity_token(DEV, V, "channel:QkFE", "production")
+    liveactivity.on_review_final("doorbell", "ch1", now=t1)
+    reply["channel:QkFE"] = (False, "400 BadChannelId")
+    asyncio.run(liveactivity.sweep_once(now=t1 + liveactivity.GRACE))
+    del reply["channel:QkFE"]
+    check("a refused channel is forgotten (next card uses a token)",
+          db.get_config("la_channel:production:" + DEV, "") == "" and db.la_activity_for(DEV, V) is None)
+    db.set_config("la_broadcast", "")
+
     # --- turning it off
     r = c.post("/v1/liveactivity/register", json={"pairing_code": CODE, "device_token": DEV, "start_token": ""})
     check("empty start token turns Live Activities off", r.status_code == 200 and db.la_start_token_for(DEV) is None)

@@ -43,7 +43,19 @@ ATTRIBUTES_TYPE = "ApexAlertAttributes"
 VISIT = db.LA_VISIT
 _GONE = ("410", "BadDeviceToken", "Unregistered", "BadEnvironmentKeyInToken", "ExpiredToken")
 # Content-state keys the relay keeps for itself; never sent to the phone.
-_PRIVATE = ("_pushed", "_shown")
+_PRIVATE = ("_pushed", "_shown", "_endFails")
+END_GIVE_UP = 30                   # failed end pushes (one per sweep) before the relay stops trying
+# One phone's card is changed by one thing at a time: two cameras alerting together started two
+# cards, and a sweep ending a card while an alert updated it left a row with no token (1.39.1).
+_locks: dict = {}
+
+
+def _lock(device: str) -> asyncio.Lock:
+    key = (id(asyncio.get_running_loop()), device)
+    lock = _locks.get(key)
+    if lock is None:
+        lock = _locks[key] = asyncio.Lock()
+    return lock
 
 # Frigate's delivery-company sub labels (cars), as a person would say them.
 _COMPANIES = {"amazon": "Amazon", "ups": "UPS", "fedex": "FedEx", "usps": "USPS", "dhl": "DHL"}
@@ -162,7 +174,8 @@ async def on_person_alert(device_tokens: list, camera: str, camera_name: str, ti
     now = int(time.time())
     for device in device_tokens:
         try:
-            await _for_device(device, camera, camera_name or camera, title, body, review_id, now, who, zones)
+            async with _lock(device):
+                await _for_device(device, camera, camera_name or camera, title, body, review_id, now, who, zones)
         except Exception as exc:  # a Live Activity must never take the alert path down
             print(f"[liveactivity] {device[:8]}… {camera}: {exc!r}", flush=True)
 
@@ -318,26 +331,37 @@ async def push_names(now: Optional[int] = None) -> int:
     except Exception as exc:
         print(f"[liveactivity] names: {exc!r}", flush=True)
         return 0
-    for row in rows:
-        state = _load(row["state"])
-        shown = state.get("_shown") or {}
-        if not shown or not state.get("who") or shown.get("who") == state.get("who") or row["ending_at"] is not None:
-            continue
-        state["lastSeen"] = float(now)
-        state["title"], state["body"] = (t[:n] for t, n in zip(_visit_copy(state), (120, 200)))
-        payload = {"aps": {"timestamp": now, "event": "update", "content-state": _public(state),
-                           "stale-date": now + CAP}}
+    for listed in rows:
+        device = listed["device_token"]
         try:
-            ok, detail = await apns.send_liveactivity(row["activity_token"], row["environment"], payload)
+            async with _lock(device):
+                row = db.la_activity_for(device, VISIT)
+                if row is None or not row["activity_token"] or row["ending_at"] is not None:
+                    continue
+                state = _load(row["state"])
+                shown = state.get("_shown") or {}
+                if not shown or not state.get("who") or shown.get("who") == state.get("who"):
+                    continue
+                state["lastSeen"] = float(now)
+                state["title"], state["body"] = (t[:n] for t, n in zip(_visit_copy(state), (120, 200)))
+                payload = {"aps": {"timestamp": now, "event": "update", "content-state": _public(state),
+                                   "stale-date": now + CAP}}
+                ok, detail = await apns.send_liveactivity(row["activity_token"], row["environment"], payload)
+                if not ok:
+                    continue
+                # Only this push's own facts go back: a presence or final written during the await
+                # (camera, trail, the goodbye's AI line) stays.
+                latest = db.la_activity_for(device, VISIT)
+                if latest is None:
+                    continue
+                fresh = _load(latest["state"])
+                fresh["_pushed"] = now
+                fresh["_shown"] = {**(fresh.get("_shown") or shown), "who": state.get("who")}
+                db.la_set_state(device, VISIT, json.dumps(fresh))
+                updated += 1
+                print(f"[liveactivity] {device[:8]}… visit: it's {state['who']}", flush=True)
         except Exception as exc:
             print(f"[liveactivity] names: {exc!r}", flush=True)
-            continue
-        if ok:
-            state["_pushed"] = now
-            state["_shown"] = {**shown, "who": state.get("who")}
-            db.la_set_state(row["device_token"], row["camera"], json.dumps(state))
-            updated += 1
-            print(f"[liveactivity] {row['device_token'][:8]}… visit: it's {state['who']}", flush=True)
     return updated
 
 
@@ -370,36 +394,83 @@ def _goodbye(row, now: int) -> dict:
 
 
 async def sweep_once(now: Optional[int] = None) -> int:
-    """End activities whose people left (or that hit the backstop). Returns how many rows were closed."""
+    """End activities whose people left (or that hit the backstop), and keep a long visit's card from
+    going stale. Returns how many rows were closed."""
     now = int(now if now is not None else time.time())
     closed = 0
-    for row in db.la_due_activities(now, now - CAP):
-        device, key = row["device_token"], row["camera"]
-        token = row["activity_token"]
-        due = int(row["ending_at"]) if row["ending_at"] is not None else int(row["last_alert"]) + CAP
-        if not token:
-            # The app hasn't reported this activity's token (yet): nothing can end it from here. It
-            # may still come (the app reports it when iOS wakes it), so wait a little before letting go.
-            if now - due < TOKEN_WAIT:
+    for listed in db.la_due_activities(now, now - CAP):
+        device, key = listed["device_token"], listed["camera"]
+        async with _lock(device):
+            row = db.la_activity_for(device, key)
+            if row is None:
                 continue
-            print(f"[liveactivity] {device[:8]}… {key}: can't end, the phone never sent its token", flush=True)
-            db.delete_la_activity(device, key)
-            closed += 1
-            continue
-        state = _goodbye(row, now)
-        # The goodbye for a moment, then off the Lock Screen: it only belongs there while someone is.
-        payload = {"aps": {"timestamp": now, "event": "end", "content-state": state,
-                           "dismissal-date": now + (GOODBYE if key == VISIT else 0)}}
-        ok, detail = await apns.send_liveactivity(token, row["environment"], payload, priority=10)
-        if not ok and not _gone(detail):
-            print(f"[liveactivity] {device[:8]}… {key}: end failed {detail}, retrying", flush=True)
-            continue                # transient: try again next sweep
-        why = "everyone left" if row["ending_at"] is not None else f"no final in {CAP // 60} min"
-        print(f"[liveactivity] {device[:8]}… {key}: ended ({why}: {state.get('title', '')})" if ok
-              else f"[liveactivity] {device[:8]}… {key}: already gone ({detail})", flush=True)
-        db.delete_la_activity(device, key)
-        closed += 1
+            due = int(row["ending_at"]) if row["ending_at"] is not None else int(row["last_alert"]) + CAP
+            if now < due:
+                continue            # someone came back while this sweep was busy
+            if await _end(row, now, due):
+                closed += 1
+    await _refresh_long_visits(now)
     return closed
+
+
+async def _end(row, now: int, due: int) -> bool:
+    """One due row: ended (True), or kept for the next sweep (False). Caller holds the lock."""
+    device, key = row["device_token"], row["camera"]
+    token = row["activity_token"]
+    if not token:
+        # The app hasn't reported this activity's token (yet): nothing can end it from here. It
+        # may still come (the app reports it when iOS wakes it), so wait a little before letting go.
+        if now - due < TOKEN_WAIT:
+            return False
+        print(f"[liveactivity] {device[:8]}… {key}: can't end, the phone never sent its token", flush=True)
+        db.delete_la_activity(device, key)
+        return True
+    state = _goodbye(row, now)
+    # The goodbye for a moment, then off the Lock Screen: it only belongs there while someone is.
+    payload = {"aps": {"timestamp": now, "event": "end", "content-state": state,
+                       "dismissal-date": now + (GOODBYE if key == VISIT else 0)}}
+    ok, detail = await apns.send_liveactivity(token, row["environment"], payload, priority=10)
+    channel = token.startswith(apns.CHANNEL_PREFIX)
+    if not ok and channel and detail.startswith(("400", "404", "410")):
+        # The channel itself is bad (deleted, or broadcast was switched off): forget it, so the
+        # next card falls back to a token instead of naming a dead channel again.
+        db.set_config(f"la_channel:{row['environment']}:{device}", "")
+        print(f"[liveactivity] {device[:8]}… broadcast channel refused ({detail}); forgotten", flush=True)
+    elif not ok and not _gone(detail):
+        fails = int(_load(row["state"]).get("_endFails") or 0) + 1
+        if fails < END_GIVE_UP:
+            db.la_set_state(device, key, db._merge_state(row["state"], _endFails=fails))
+            print(f"[liveactivity] {device[:8]}… {key}: end failed {detail}, retrying ({fails})", flush=True)
+            return False        # transient: try again next sweep
+        print(f"[liveactivity] {device[:8]}… {key}: end failed {fails} times ({detail}); giving up", flush=True)
+    why = "everyone left" if row["ending_at"] is not None else f"no final in {CAP // 60} min"
+    print(f"[liveactivity] {device[:8]}… {key}: ended ({why}: {state.get('title', '')})" if ok
+          else f"[liveactivity] {device[:8]}… {key}: not ended ({detail})", flush=True)
+    db.delete_la_activity(device, key)
+    return True
+
+
+async def _refresh_long_visits(now: int) -> None:
+    """A visit that goes on and on under one review sends nothing new (only first alerts push), so
+    its stale date would pass with someone still there and the phone would end it. Move it on."""
+    for listed in db.la_visits_with_tokens():
+        device = listed["device_token"]
+        async with _lock(device):
+            row = db.la_activity_for(device, VISIT)
+            if row is None or not row["activity_token"] or row["ending_at"] is not None:
+                continue
+            state = _load(row["state"])
+            if not state.get("_pushed") or now - int(state["_pushed"]) < REFRESH or now - int(row["last_alert"]) >= CAP:
+                continue
+            state["lastSeen"] = float(int(row["last_alert"]))
+            payload = {"aps": {"timestamp": now, "event": "update", "content-state": _public(state),
+                               "stale-date": now + CAP}, }
+            ok, _ = await apns.send_liveactivity(row["activity_token"], row["environment"], payload, priority=5)
+            if ok:
+                latest = db.la_activity_for(device, VISIT)
+                if latest is not None:
+                    db.la_set_state(device, VISIT, db._merge_state(latest["state"], _pushed=now))
+                print(f"[liveactivity] {device[:8]}… visit: still there, card kept fresh", flush=True)
 
 
 async def sweeper() -> None:
