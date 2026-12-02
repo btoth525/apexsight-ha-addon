@@ -291,7 +291,8 @@ def _publish_house_entities(client) -> None:
     # so this attribute never drifts from the actual delivery filter. Best-effort.
     mutes = []
     try:
-        r = requests.get(f"{RELAY_URL}/v1/mode", timeout=5)
+        # The relay requires the household code for /v1/mode (1.40.0): it reports occupancy.
+        r = requests.get(f"{RELAY_URL}/v1/mode", params={"pairing_code": PAIRING_CODE}, timeout=5)
         if r.ok:
             mutes = r.json().get("mutes", []) or []
     except Exception:

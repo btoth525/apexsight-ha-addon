@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.40.0 — security
+
+- **Only the household's pairing code registers a phone or sends an alert.** Any code used to register
+  a phone, and `/v1/notify` only checked that a phone existed under the code, so anyone on the
+  internet could push to a made-up household and, through the Live Activity hook, rewrite the real
+  visit card. With `PAIRING_CODE` set, `/v1/register` and `/v1/notify` now answer 403 to any other code.
+- **`GET /v1/mode` requires the code by default** (`REQUIRE_MODE_CODE`, now on): it reported home/away,
+  who set it and the camera roster to anyone. The bridge sends the code now; every app build in the
+  house already did.
+- **The pairing code is blanked out of the access log** (`pairing_code=***`): GETs carry it in the URL,
+  and the log printed every URL.
+- A new camera's alert during a long visit (a review still open past 20 min) updates the card instead
+  of starting a second one.
+
 ## 1.39.2
 
 - **A long visit under one review really stays up.** One review sends one alert, so nothing moved

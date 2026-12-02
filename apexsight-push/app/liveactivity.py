@@ -187,7 +187,9 @@ async def _for_device(device: str, camera: str, camera_name: str, title: str, bo
     if start is None:
         return
     row = db.la_activity_for(device, VISIT)
-    showing = row is not None and now - int(row["last_alert"]) < CAP
+    # A card is still up while its backstop hasn't passed: an hour with a review open (1.39.2), else
+    # 20 min. Using 20 min here started a second card on a long visit's next camera.
+    showing = row is not None and now - int(row["last_alert"]) < _cap(row)
     previous = _load(row["state"]) if showing else {}
 
     trail = list(previous.get("trail") or [])

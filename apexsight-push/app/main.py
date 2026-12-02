@@ -15,7 +15,9 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
+import re
 import socket
 import tempfile
 import time
@@ -50,13 +52,43 @@ def _canonical_code(code: str) -> str:
     code = (code or "").upper().strip()
     return PAIRING_CODE if PAIRING_CODE and code in LEGACY_PAIRING_CODES else code
 
+
+def _is_household(code: str) -> bool:
+    """This relay serves one household when PAIRING_CODE is set: only its code may register a phone
+    or send an alert (1.40.0). Before, any code registered a phone, and a phone under a made-up code
+    was all `/v1/notify` checked, so anyone on the internet could push to it and, through the Live
+    Activity hook, rewrite the household's visit card ("Mallory · Doorbell"). Without PAIRING_CODE
+    (a multi-household relay) every code is its own household, as before."""
+    if not PAIRING_CODE:
+        return True
+    return hmac.compare_digest(_canonical_code(code).encode(), PAIRING_CODE.encode())
+
+
+class _RedactPairingCode(logging.Filter):
+    """The access log printed every request URL, and GETs carry `?pairing_code=` (the app's mode
+    poll, the bridge's every 30 s): the code that can snooze, disarm and fire the siren sat in plain
+    text in the add-on log. Blank it before the line is written."""
+    _pattern = re.compile(r"(pairing_code=)[^&\s\"']+", re.IGNORECASE)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._pattern.sub(r"\1***", a) if isinstance(a, str) else a for a in record.args)
+        if isinstance(record.msg, str):
+            record.msg = self._pattern.sub(r"\1***", record.msg)
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_RedactPairingCode())
+
 # GET /v1/mode exposes live house occupancy (home/away), armed_by, and the camera roster — a
 # burglary-timing oracle if left open. Gating it requires that every caller sends the pairing code;
 # the app does, but OLD app builds' widget/silent-push fetch does not, so enabling this is DEPLOY-
 # COUPLED: turn it on only after the app build that teaches SharedHouseModeFetch to send the code is
 # on every phone, or the Lock Screen widget's mode goes blank. Default off so deploying the relay is
 # always safe; flip REQUIRE_MODE_CODE=true once the app has shipped.
-REQUIRE_MODE_CODE = os.environ.get("REQUIRE_MODE_CODE", "").strip().lower() in ("1", "true", "yes", "on")
+# 1.40.0: ON by default. Every app build in the house sends the code (builds 300+), and the bridge does
+# now too; set REQUIRE_MODE_CODE=false only to serve an old build's widget.
+REQUIRE_MODE_CODE = os.environ.get("REQUIRE_MODE_CODE", "true").strip().lower() in ("1", "true", "yes", "on")
 
 # --- Doorpanel: pair each response clip with its on-screen takeover ------------------------------
 # The add-on runs inside HA (homeassistant_api: true), so it can press the ESPHome Doorpanel's
@@ -582,6 +614,8 @@ def root() -> RedirectResponse:
 
 @app.post("/v1/register")
 def register(body: RegisterIn, _: None = Depends(rate_limit)) -> dict:
+    if not _is_household(body.pairing_code):
+        raise HTTPException(status_code=403, detail="bad pairing code")
     env = body.environment if body.environment in ("production", "sandbox") else "production"
     db.upsert_device(
         body.device_token, _canonical_code(body.pairing_code), env, body.platform,
@@ -1429,6 +1463,8 @@ def _visitor_name(code: str, body: "NotifyIn") -> Optional[str]:
 async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
     if not apns.is_configured():
         raise HTTPException(status_code=503, detail="APNs not configured on relay")
+    if not _is_household(body.pairing_code):
+        raise HTTPException(status_code=403, detail="bad pairing code")
     code = _canonical_code(body.pairing_code)
     if not db.devices_for(code):
         # Nothing registered under this code yet — not an error the bridge should retry on.
