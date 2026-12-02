@@ -1692,8 +1692,31 @@ async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
     # after one phone's transient failure no longer re-buzzes the phones that already got it.
     log_key = (body.collapse_id or body.review_id) if body.kind else body.review_id
 
+    def _cooldown_gate(token: str) -> tuple[bool, str]:
+        """The app's per-camera Alert Cooldown (1.41.0): a NEW alert on a camera this phone was
+        alerted for less than its cooldown ago is skipped. Only first-stage review alerts; a re-post
+        of the same review, follow-ups and smart alerts always pass. Fail-open."""
+        if follow_up or body.kind or not body.camera or not body.review_id:
+            return True, ""
+        try:
+            prefs = json.loads(db.get_config(f"prefs:{token}") or "{}")
+            per = prefs.get("camera_cooldowns") or {}
+            seconds = float(per.get(body.camera, prefs.get("default_cooldown", 0)) or 0)
+            if seconds <= 0:
+                return True, ""
+            last_ts, _, last_review = (db.get_config(f"cooldown:{token}:{body.camera}", "") or "").partition("|")
+            if last_review and last_review != body.review_id and now - float(last_ts or 0) < seconds:
+                return False, f"cooldown {int(seconds)}s on {body.camera}"
+        except Exception:  # noqa: BLE001 — fail-open: a cooldown hiccup never costs an alert
+            pass
+        return True, ""
+
     def device_gate(token: str) -> tuple[bool, str]:
         deliver, reason = _prefs_gate(token)
+        if deliver:
+            cool, why = _cooldown_gate(token)
+            if not cool:
+                return False, why
         if not deliver or not log_key:
             return deliver, reason
         # Per-phone, per-review history: never the same phase twice (a second AI description for
@@ -1753,6 +1776,12 @@ async def notify(body: NotifyIn, _: None = Depends(rate_limit)) -> dict:
         # A phone whose send failed — or a send that raised outright — gets its claim back, so the
         # bridge's retry can still reach it (the phones that DID get it are skipped, not re-buzzed).
         delivered_set = set(result.get("delivered") or [])
+        if not follow_up and not body.kind and body.camera and body.review_id:
+            for token in delivered_set:
+                try:
+                    db.set_config(f"cooldown:{token}:{body.camera}", f"{now}|{body.review_id}")
+                except Exception:  # noqa: BLE001
+                    pass
         for token in set(claimed):
             try:
                 if token in delivered_set:

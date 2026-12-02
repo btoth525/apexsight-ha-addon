@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.41.0
+
+- **The app's Alert Cooldown now applies to pushes.** The relay never had one, so the setting only
+  ever gated local notifications (which aren't used once Instant Push is on). Each phone's synced
+  prefs carry `camera_cooldowns` + `default_cooldown` (app build 314+); a NEW review alert on a camera
+  that phone was alerted for less than its cooldown ago is skipped. Follow-ups, a re-post of the same
+  review, and smart alerts always pass. Fail-open.
+- **A house-mode change no longer holds up alerts.** The bridge posted it on the MQTT thread and the
+  relay answers only after pushing it to every phone; with APNs slow, alerts and doorbell rings waited
+  10-20 s. Now one worker thread posts modes in order.
+
 ## 1.40.0 — security
 
 - **Only the household's pairing code registers a phone or sends an alert.** Any code used to register

@@ -21,6 +21,7 @@ import datetime
 import json
 import math
 import os
+import queue
 import re
 import sqlite3
 import sys
@@ -1538,11 +1539,29 @@ def on_message(client, userdata, msg):
         log(f"message on {getattr(msg, 'topic', '?')} failed: {exc!r}")
 
 
+_mode_queue: "queue.Queue[str]" = queue.Queue()
+
+
+def _mode_worker() -> None:
+    while True:
+        mode = _mode_queue.get()
+        try:
+            _post_mode(mode)
+        except Exception as exc:  # noqa: BLE001
+            log(f"mode post failed: {exc!r}")
+
+
+threading.Thread(target=_mode_worker, daemon=True, name="mode-poster").start()
+
+
 def _on_message(client, userdata, msg):
     # House mode arrives as a plain string ("home"/"night"/"away"), not JSON — handle it before the
     # JSON decode below (which would otherwise reject it).
     if msg.topic == MODE_TOPIC:
-        _post_mode(msg.payload.decode("utf-8", "ignore"))
+        # Off the MQTT thread (1.41.0): the relay answers a mode change only after pushing it to every
+        # phone, and with APNs slow that held every alert and doorbell ring 10-20 s. One worker, in
+        # order, so home -> away -> home can't land out of order.
+        _mode_queue.put(msg.payload.decode("utf-8", "ignore"))
         return
     # Doorbell ring — any message on this topic fires the VoIP push (payload content ignored).
     # Worker thread, like the talkback handlers: the ring's own POST must not block the loop, and it
