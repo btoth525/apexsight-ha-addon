@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.43.2
+
+- **A visit card with no token still comes down.** When a card is due to end and the phone never sent
+  its token, the relay sends that phone one silent push (`la_end`: the visit, the goodbye, when to
+  dismiss) and the app (build 323+) ends its own card. The 3-minute wait and the give-up are unchanged.
+
 ## 1.43.1
 
 - **A car driving out is no longer named after a parked one.** A track with no plate took a home

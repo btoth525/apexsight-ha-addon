@@ -428,6 +428,20 @@ async def _end(row, now: int, due: int) -> bool:
     if not token:
         # The app hasn't reported this activity's token (yet): nothing can end it from here. It
         # may still come (the app reports it when iOS wakes it), so wait a little before letting go.
+        # Meanwhile ask the APP to take the card down: a silent push wakes it, and it ends its own
+        # card with the goodbye (1.43.2; needs app build 323). One phone on iOS 27.3 has never been
+        # given a card token by iOS, so every card of hers stayed up until she opened the app.
+        if key == VISIT and not _load(row["state"]).get("_bgEnd"):
+            state = _goodbye(row, now)
+            try:
+                ok, detail = await apns.send_background(device, row["environment"], {
+                    "aps": {"content-available": 1},
+                    "la_end": {"visit": state.get("arrived") or 0, "state": state, "dismiss": now + GOODBYE}})
+            except Exception as exc:  # noqa: BLE001 — a fallback must never break the sweep
+                ok, detail = False, repr(exc)
+            db.la_set_state(device, key, db._merge_state(row["state"], _bgEnd=now))
+            print(f"[liveactivity] {device[:8]}… {key}: no card token; asked the app to end it "
+                  f"({'sent' if ok else detail})", flush=True)
         if now - due < TOKEN_WAIT:
             return False
         print(f"[liveactivity] {device[:8]}… {key}: can't end, the phone never sent its token", flush=True)

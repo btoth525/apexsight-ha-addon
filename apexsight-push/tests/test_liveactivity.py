@@ -32,6 +32,18 @@ sent = []
 reply = {"result": (True, "ok")}
 
 
+background = []
+
+
+async def fake_background(device_token, environment, payload):
+    background.append((device_token, payload))
+    return True, "ok"
+
+
+apns.send_background = fake_background
+liveactivity.apns.send_background = fake_background
+
+
 async def fake_send(token, environment, payload, priority=10):
     sent.append((token, payload, priority))
     return reply.get(token, reply["result"])
@@ -229,6 +241,14 @@ with TestClient(m.app) as c:
     alert(["person"], review="visit5")
     liveactivity.on_review_final("doorbell", "visit5", now=now)
     sent.clear()
+    background.clear()
+    asyncio.run(liveactivity.sweep_once(now=now + liveactivity.GRACE + 5))
+    asyncio.run(liveactivity.sweep_once(now=now + liveactivity.GRACE + 20))
+    check("no token: the app is asked ONCE, by silent push, to end its own card with the goodbye",
+          len(background) == 1 and background[0][0] == DEV
+          and background[0][1]["aps"] == {"content-available": 1}
+          and background[0][1]["la_end"]["state"].get("gone") is True
+          and background[0][1]["la_end"]["dismiss"] > now and not sent)
     check("never comes: given up after the wait", asyncio.run(liveactivity.sweep_once(
           now=now + liveactivity.GRACE + liveactivity.TOKEN_WAIT + 1)) == 1 and not sent
           and db.la_activity_for(DEV, V) is None)
