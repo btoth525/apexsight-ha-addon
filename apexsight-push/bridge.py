@@ -60,6 +60,7 @@ FRIGATE_PROFILE_TOPIC = os.environ.get("FRIGATE_PROFILE_TOPIC", "frigate/profile
 # into the shared relay DB so the relay can build the daily recap without querying
 # Frigate over HTTP. The relay reads from the same SQLite file.
 EVENTS_TOPIC = (TOPIC[: -len("/reviews")] + "/events") if TOPIC.endswith("/reviews") else "frigate/events"
+FRIGATE_TOPIC_PREFIX = TOPIC[: -len("/reviews")] if TOPIC.endswith("/reviews") else "frigate"
 # House mode (home/night/away) — an HA automation publishes it here on Alarmo state change; we
 # forward it to the relay's /v1/mode so app-closed pushes follow the mode. Retained, so a bridge
 # restart re-reads the current mode immediately.
@@ -1713,6 +1714,41 @@ def _recording_check(names: list, config_at: float) -> tuple:
     return saved, names, config_at
 
 
+HEAL_AFTER = 180        # live with nothing saved this long: restart that camera's stream
+HEAL_EVERY = 300        # and at most this often
+_heal_state: dict = {}  # camera -> {"since": first seen not saving, "healed": last restart}
+
+
+def _heal_recording(client, cameras, recording) -> None:
+    """A camera that is live but saving nothing gets its stream restarted (off, then on again).
+
+    Frigate records and detects with one ffmpeg per camera. When the camera's stream advertises an
+    audio track that carries nothing at the moment ffmpeg connects, the recording output waits for a
+    first audio frame forever: detection runs, nothing is saved, nothing is logged (reproduced
+    2026-12-02 with Frigate's own arguments; the Owlet bridge's audio is what went quiet). A fresh
+    connection once the audio is back records normally, so reconnect, and keep trying."""
+    now = time.time()
+    for name, saved in (recording or {}).items():
+        live = ((cameras or {}).get(name) or 0) > 0
+        if saved or not live:
+            _heal_state.pop(name, None)
+            continue
+        entry = _heal_state.setdefault(name, {"since": now, "healed": 0.0})
+        if now - entry["since"] < HEAL_AFTER or now - entry["healed"] < HEAL_EVERY:
+            continue
+        entry["healed"] = now
+        topic = f"{FRIGATE_TOPIC_PREFIX}/{name}/enabled/set"
+        log(f"health: {name} is live but nothing has been saved for {int(now - entry['since'])}s; restarting its stream")
+        try:
+            client.publish(topic, "OFF", qos=1)
+            time.sleep(8)
+        finally:
+            # Never leave a camera off: ON goes out whatever happened above, twice.
+            client.publish(topic, "ON", qos=1)
+            time.sleep(2)
+            client.publish(topic, "ON", qos=1)
+
+
 def _health_ticker(client) -> None:
     """Every minute: is Frigate answering, is every camera delivering frames, is the alert feed
     connected? `health.HealthWatch` decides what is worth telling the phones (1.42.0)."""
@@ -1737,6 +1773,7 @@ def _health_ticker(client) -> None:
                     frigate_ok = False
             else:
                 frigate_ok = True   # no LAN API configured: nothing to judge
+            _heal_recording(client, cameras, recording)
             for message in watch.feed(time.time(), frigate_ok, cameras, client.is_connected(), recording):
                 log(f"health: {message['title']} — {message['body']}")
                 _post_smart({"pairing_code": PAIRING_CODE, "title": message["title"], "body": message["body"],

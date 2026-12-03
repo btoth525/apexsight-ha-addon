@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.43.4
+
+- **A camera that is live but not recording restarts its own stream.** Cause of the 26-minute gap,
+  reproduced with Frigate's own ffmpeg arguments: when a stream advertises an audio track that is
+  silent at the moment ffmpeg connects (the Owlet bridge's audio), the recording output waits for a
+  first audio frame forever while detection runs; nothing is saved and nothing is logged. After 3
+  minutes live with nothing saved, the bridge now turns that camera off and on again over MQTT
+  (`frigate/<camera>/enabled/set`; about 11 s without that camera), at most every 5 minutes, until it
+  records. The 10-minute "isn't recording" alert stays as the backstop.
+
 ## 1.43.3
 
 - **"Live but not recording" is now a health alert.** For every camera Frigate records around the clock,
