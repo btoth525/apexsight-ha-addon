@@ -16,6 +16,7 @@ from typing import Optional
 CAMERA_AFTER = 300
 RECORD_AFTER = 600      # live but saving no recordings (1.43.3)
 SYSTEM_AFTER = 180
+SOUND_AFTER = 180       # baby monitor: picture up, the camera's own sound missing (1.44.0)
 AGAIN = 6 * 3600
 
 
@@ -34,11 +35,20 @@ class HealthWatch:
         self.down: dict = {}
 
     def feed(self, now: float, frigate_ok: bool, cameras: Optional[dict], feed_ok: bool,
-             recording: Optional[dict] = None) -> list:
+             recording: Optional[dict] = None, monitor_sound: Optional[dict] = None) -> list:
         """One snapshot. `cameras` maps name -> frames per second (None when Frigate didn't answer).
         `recording` maps an always-recording camera -> whether a recording was saved in the last few
         minutes. Returns the pushes to send: dicts with `key`, `title`, `body`."""
         states = {"frigate": frigate_ok, "feed": feed_ok}
+        # The baby monitor's sound, from the Owlet bridge's own health report: name -> True (the
+        # camera's sound is arriving) / False (the picture is up but the sound is not). A monitor
+        # nobody can hear looks exactly like a quiet night, so it gets its own message. None when
+        # the bridge didn't answer: that says nothing (its picture going away is the camera alert).
+        if monitor_sound is not None:
+            for name, sound_ok in monitor_sound.items():
+                states[f"sound:{name}"] = bool(sound_ok)
+            for key in [k for k in self.down if k.startswith("sound:") and k not in states]:
+                del self.down[key]
         # A camera can only be judged while Frigate answers; if Frigate is down, that is the message.
         if frigate_ok and cameras is not None:
             for name, fps in cameras.items():
@@ -65,7 +75,8 @@ class HealthWatch:
                 continue
             if entry is None:
                 entry = self.down[key] = {"since": now, "told": None}
-            after = CAMERA_AFTER if key.startswith("camera:") else RECORD_AFTER if key.startswith("rec:") else SYSTEM_AFTER
+            after = (CAMERA_AFTER if key.startswith("camera:") else RECORD_AFTER if key.startswith("rec:")
+                     else SOUND_AFTER if key.startswith("sound:") else SYSTEM_AFTER)
             if entry["told"] is None and now - entry["since"] >= after:
                 entry["told"] = now
                 newly.append(key)
@@ -82,6 +93,11 @@ class HealthWatch:
                 out.append({"key": key, "title": f"⚠️ {_name(name)} isn't recording",
                             "body": f"The camera is live but {'still ' if still else ''}nothing has been saved for "
                                     f"{_minutes(now - self.down[key]['since'])}. Restarting Frigate usually fixes it."})
+            for key in sorted(k for k in group if k.startswith("sound:")):
+                out.append({"key": key, "title": "⚠️ Baby monitor has no sound",
+                            "body": f"The picture is live but the camera's sound has {'still ' if still else ''}been "
+                                    f"missing for {_minutes(now - self.down[key]['since'])}. "
+                                    "You would not hear the room. Open the monitor and check."})
             if "frigate" in group:
                 out.append({"key": "frigate", "title": "⚠️ Camera system not responding",
                             "body": ("Still down" if still else "Frigate has stopped answering")
@@ -109,6 +125,9 @@ class HealthWatch:
         if key.startswith("rec:"):
             return {"key": f"ok:{key}", "title": f"✅ {_name(key.split(':', 1)[1])} is recording again",
                     "body": f"Nothing was saved for {_minutes(seconds)}."}
+        if key.startswith("sound:"):
+            return {"key": f"ok:{key}", "title": "✅ Baby monitor sound is back",
+                    "body": f"It was missing for {_minutes(seconds)}."}
         if key.startswith("camera:"):
             what = f"{_name(key.split(':', 1)[1])} camera"
         else:

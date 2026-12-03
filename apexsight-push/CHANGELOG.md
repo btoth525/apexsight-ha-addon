@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.44.0
+
+- **"Baby monitor has no sound" is a health alert.** The Owlet bridge now reports its own health
+  (`/api/health`: is the picture flowing, is the camera's own sound arriving or is silence being
+  filled in, how many readers the audio feed has). The watchdog asks it every minute. Three minutes
+  with the picture up and the camera's sound missing (or the audio pump down, or two readers
+  splitting the feed) pushes "⚠️ Baby monitor has no sound"; it says when the sound is back. If the
+  bridge can't be asked, nothing is claimed. `OWLET_HEALTH_URL=off` disables it.
+
 ## 1.43.4
 
 - **A camera that is live but not recording restarts its own stream.** Cause of the 26-minute gap,

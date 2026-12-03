@@ -69,5 +69,47 @@ check("camera offline AND not recording: only the offline message",
 check("a check that couldn't be made says nothing", health.HealthWatch().feed(0, True, cams, True, {}) == []
       and health.HealthWatch().feed(0, True, cams, True, None) == [])
 
+# ---- baby monitor sound (1.44.0) ----
+w = health.HealthWatch()
+check("sound fine: nothing", w.feed(0, True, cams, True, None, {"owlet": True}) == [])
+check("sound just went missing: not yet", w.feed(60, True, cams, True, None, {"owlet": False}) == []
+      and w.feed(200, True, cams, True, None, {"owlet": False}) == [])
+out = w.feed(60 + health.SOUND_AFTER, True, cams, True, None, {"owlet": False})
+check("3 min with picture but no sound: one push", len(out) == 1 and out[0]["title"] == "⚠️ Baby monitor has no sound"
+      and "would not hear" in out[0]["body"])
+check("no repeat a minute later", w.feed(60 + health.SOUND_AFTER + 60, True, cams, True, None, {"owlet": False}) == [])
+check("the bridge not answering changes nothing (no all-clear, no alarm)",
+      w.feed(400, True, cams, True, None, None) == [] and "sound:owlet" in w.down)
+out = w.feed(500, True, cams, True, None, {"owlet": True})
+check("sound back: one all-clear", len(out) == 1 and "sound is back" in out[0]["title"])
+w = health.HealthWatch()
+w.feed(0, True, cams, True, None, {"owlet": False})
+check("a talk-back pause that ends inside 3 min: silence", w.feed(120, True, cams, True, None, {"owlet": True}) == []
+      and not w.down)
+w = health.HealthWatch()
+w.feed(0, True, cams, True, None, {"owlet": False})
+check("picture gone (camera dropped from the report): forgotten, the camera alert covers it",
+      w.feed(60, True, cams, True, None, {}) == [] and "sound:owlet" not in w.down)
+
+import os, sys, types
+os.environ.setdefault("RELAY_URL", "http://x"); os.environ.setdefault("PAIRING_CODE", "TEST")
+try:
+    import bridge
+    good = {"cameras": {"owlet": {"video": {"alive": True}, "audio": {"pump_running": True, "camera_sound": True,
+                                                                    "silence_for": 0, "readers": 1}}}}
+    check("report: healthy -> sound ok", bridge.monitor_sound_states(good) == {"owlet": True})
+    def variant(**audio):
+        r = {"cameras": {"owlet": {"video": {"alive": True}, "audio": dict(good["cameras"]["owlet"]["audio"], **audio)}}}
+        return bridge.monitor_sound_states(r)
+    check("report: short fill (talk-back) is fine", variant(camera_sound=False, silence_for=40) == {"owlet": True})
+    check("report: 2 min of filled silence is not", variant(camera_sound=False, silence_for=130) == {"owlet": False})
+    check("report: pump down is not", variant(pump_running=False) == {"owlet": False})
+    check("report: two readers is not", variant(readers=2) == {"owlet": False})
+    nopic = {"cameras": {"owlet": {"video": {"alive": False}, "audio": {"pump_running": False}}}}
+    check("report: no picture -> not judged", bridge.monitor_sound_states(nopic) == {})
+    check("report: empty/garbage -> nothing", bridge.monitor_sound_states({}) == {} and bridge.monitor_sound_states(None) == {})
+except ImportError as exc:
+    print("SKIP bridge import:", exc)
+
 print(f"\n{sum(ok)}/{len(ok)} passed")
 raise SystemExit(0 if all(ok) else 1)

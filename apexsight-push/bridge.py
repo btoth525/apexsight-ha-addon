@@ -1714,6 +1714,42 @@ def _recording_check(names: list, config_at: float) -> tuple:
     return saved, names, config_at
 
 
+# The Owlet bridge's own health report (bridge image 2026-12-03+): picture, the camera's sound vs
+# silence being filled in, how many readers its audio feed has. Same LAN host as Frigate unless
+# OWLET_HEALTH_URL says otherwise; "off" disables the check.
+OWLET_HEALTH_URL = (os.environ.get("OWLET_HEALTH_URL")
+                    or (f"http://{_FRIGATE_LAN_HOST}:8088/api/health" if _FRIGATE_LAN_HOST else "")).strip()
+
+
+def monitor_sound_states(report: dict) -> dict:
+    """Bridge health report -> {camera: is its own sound arriving}. Only cameras whose PICTURE is up
+    are judged (a camera with no picture is the camera-offline alert, not this one). Sound counts as
+    missing when the bridge has been filling silence for 2 minutes or more, when its audio pump is
+    not running, or when more than one process reads the audio feed (they split the sound)."""
+    out = {}
+    for name, cam in ((report or {}).get("cameras") or {}).items():
+        video = cam.get("video") or {}
+        audio = cam.get("audio") or {}
+        if video.get("alive") is not True:
+            continue
+        filling = audio.get("camera_sound") is False and (audio.get("silence_for") or 0) >= 120
+        out[name] = bool(audio.get("pump_running")) and not filling and (audio.get("readers") or 0) <= 1
+    return out
+
+
+def _monitor_sound():
+    """None when there is no bridge to ask or it didn't answer (never an alarm from our own failure)."""
+    if not OWLET_HEALTH_URL or OWLET_HEALTH_URL.lower() == "off":
+        return None
+    try:
+        r = requests.get(OWLET_HEALTH_URL, timeout=6)
+        if r.status_code != 200:
+            return None
+        return monitor_sound_states(r.json())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 HEAL_AFTER = 180        # live with nothing saved this long: restart that camera's stream
 HEAL_EVERY = 300        # and at most this often
 _heal_state: dict = {}  # camera -> {"since": first seen not saving, "healed": last restart}
@@ -1774,7 +1810,8 @@ def _health_ticker(client) -> None:
             else:
                 frigate_ok = True   # no LAN API configured: nothing to judge
             _heal_recording(client, cameras, recording)
-            for message in watch.feed(time.time(), frigate_ok, cameras, client.is_connected(), recording):
+            for message in watch.feed(time.time(), frigate_ok, cameras, client.is_connected(), recording,
+                                      _monitor_sound()):
                 log(f"health: {message['title']} — {message['body']}")
                 _post_smart({"pairing_code": PAIRING_CODE, "title": message["title"], "body": message["body"],
                              "camera": "", "review_id": "", "kind": "system_health",
