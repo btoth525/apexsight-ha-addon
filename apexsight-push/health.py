@@ -14,6 +14,7 @@ Pure logic (no network, no clock of its own) so tests/test_health.py can pin it.
 from typing import Optional
 
 CAMERA_AFTER = 300
+RECORD_AFTER = 600      # live but saving no recordings (1.43.3)
 SYSTEM_AFTER = 180
 AGAIN = 6 * 3600
 
@@ -32,16 +33,24 @@ class HealthWatch:
         # key -> {"since": first seen down, "told": last push time or None}
         self.down: dict = {}
 
-    def feed(self, now: float, frigate_ok: bool, cameras: Optional[dict], feed_ok: bool) -> list:
+    def feed(self, now: float, frigate_ok: bool, cameras: Optional[dict], feed_ok: bool,
+             recording: Optional[dict] = None) -> list:
         """One snapshot. `cameras` maps name -> frames per second (None when Frigate didn't answer).
-        Returns the pushes to send: dicts with `key`, `title`, `body`."""
+        `recording` maps an always-recording camera -> whether a recording was saved in the last few
+        minutes. Returns the pushes to send: dicts with `key`, `title`, `body`."""
         states = {"frigate": frigate_ok, "feed": feed_ok}
         # A camera can only be judged while Frigate answers; if Frigate is down, that is the message.
         if frigate_ok and cameras is not None:
             for name, fps in cameras.items():
                 states[f"camera:{name}"] = (fps or 0) > 0
+            # A camera that is live but saving nothing: on 2026-12-02 a child's room recorded nothing
+            # for 26 minutes after a restart while its picture and detection looked healthy. Judged
+            # only while the camera itself is up (an offline camera is the other message).
+            for name, saved in (recording or {}).items():
+                if states.get(f"camera:{name}"):
+                    states[f"rec:{name}"] = bool(saved)
             # A camera removed from Frigate is no longer down.
-            for key in [k for k in self.down if k.startswith("camera:") and k not in states]:
+            for key in [k for k in self.down if k.startswith(("camera:", "rec:")) and k not in states]:
                 del self.down[key]
 
         out = []
@@ -56,7 +65,7 @@ class HealthWatch:
                 continue
             if entry is None:
                 entry = self.down[key] = {"since": now, "told": None}
-            after = CAMERA_AFTER if key.startswith("camera:") else SYSTEM_AFTER
+            after = CAMERA_AFTER if key.startswith("camera:") else RECORD_AFTER if key.startswith("rec:") else SYSTEM_AFTER
             if entry["told"] is None and now - entry["since"] >= after:
                 entry["told"] = now
                 newly.append(key)
@@ -68,6 +77,11 @@ class HealthWatch:
             cameras_down = sorted(k.split(":", 1)[1] for k in group if k.startswith("camera:"))
             if cameras_down:
                 out.append(self._cameras(cameras_down, still, now))
+            for key in sorted(k for k in group if k.startswith("rec:")):
+                name = key.split(":", 1)[1]
+                out.append({"key": key, "title": f"⚠️ {_name(name)} isn't recording",
+                            "body": f"The camera is live but {'still ' if still else ''}nothing has been saved for "
+                                    f"{_minutes(now - self.down[key]['since'])}. Restarting Frigate usually fixes it."})
             if "frigate" in group:
                 out.append({"key": "frigate", "title": "⚠️ Camera system not responding",
                             "body": ("Still down" if still else "Frigate has stopped answering")
@@ -92,6 +106,9 @@ class HealthWatch:
         return {"key": "cameras:" + ",".join(names), "title": title, "body": body}
 
     def _recovered(self, key: str, seconds: float) -> dict:
+        if key.startswith("rec:"):
+            return {"key": f"ok:{key}", "title": f"✅ {_name(key.split(':', 1)[1])} is recording again",
+                    "body": f"Nothing was saved for {_minutes(seconds)}."}
         if key.startswith("camera:"):
             what = f"{_name(key.split(':', 1)[1])} camera"
         else:

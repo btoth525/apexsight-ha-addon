@@ -49,5 +49,25 @@ w.feed(0, True, {**cams, "old_cam": 0}, True)
 w.feed(100, True, cams, True)
 check("a camera removed from Frigate is forgotten", "camera:old_cam" not in w.down)
 
+# ---- live but not recording (1.43.3) ----
+w = health.HealthWatch()
+cams = {"Ryleighs_Rm": 5, "doorbell": 5}
+check("recording fine: nothing", w.feed(0, True, cams, True, {"Ryleighs_Rm": True}) == [])
+check("nothing saved for 5 min: not yet", w.feed(60, True, cams, True, {"Ryleighs_Rm": False}) == []
+      and w.feed(360, True, cams, True, {"Ryleighs_Rm": False}) == [])
+out = w.feed(60 + 600, True, cams, True, {"Ryleighs_Rm": False})
+check("10 min live with nothing saved: one push naming the camera",
+      len(out) == 1 and "Ryleighs Rm isn't recording" in out[0]["title"] and "live" in out[0]["body"])
+check("no repeat a minute later", w.feed(60 + 660, True, cams, True, {"Ryleighs_Rm": False}) == [])
+out = w.feed(60 + 900, True, cams, True, {"Ryleighs_Rm": True})
+check("saving again: one all-clear", len(out) == 1 and "recording again" in out[0]["title"])
+w = health.HealthWatch()
+w.feed(0, True, {"Ryleighs_Rm": 0}, True, {"Ryleighs_Rm": False})
+out = w.feed(700, True, {"Ryleighs_Rm": 0}, True, {"Ryleighs_Rm": False})
+check("camera offline AND not recording: only the offline message",
+      len(out) == 1 and "camera offline" in out[0]["title"])
+check("a check that couldn't be made says nothing", health.HealthWatch().feed(0, True, cams, True, {}) == []
+      and health.HealthWatch().feed(0, True, cams, True, None) == [])
+
 print(f"\n{sum(ok)}/{len(ok)} passed")
 raise SystemExit(0 if all(ok) else 1)

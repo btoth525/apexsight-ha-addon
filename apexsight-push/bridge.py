@@ -1687,14 +1687,43 @@ def _smart_ticker() -> None:
         time.sleep(5)
 
 
+def _recording_check(names: list, config_at: float) -> tuple:
+    """For each camera set to record around the clock: was anything saved in the last 5 minutes?
+    The camera list comes from Frigate's config, re-read every 10 minutes. A check that can't be made
+    says nothing about that camera (never a false alarm from our own failure)."""
+    now = time.time()
+    if now - config_at > 600:
+        try:
+            cfg = requests.get(f"{FRIGATE_API_URL}/api/config", timeout=10).json()
+            names = [n for n, c in (cfg.get("cameras") or {}).items()
+                     if (c.get("record") or {}).get("enabled")
+                     and float(((c.get("record") or {}).get("continuous") or {}).get("days") or 0) > 0]
+            config_at = now
+        except Exception:  # noqa: BLE001
+            pass
+    saved = {}
+    for name in names:
+        try:
+            r = requests.get(f"{FRIGATE_API_URL}/api/{name}/recordings",
+                             params={"after": int(now - 300), "before": int(now)}, timeout=6)
+            if r.status_code == 200:
+                saved[name] = len(r.json()) > 0
+        except Exception:  # noqa: BLE001
+            pass
+    return saved, names, config_at
+
+
 def _health_ticker(client) -> None:
     """Every minute: is Frigate answering, is every camera delivering frames, is the alert feed
     connected? `health.HealthWatch` decides what is worth telling the phones (1.42.0)."""
     watch = health.HealthWatch()
     time.sleep(120)     # let a fresh start settle before judging anything
+    always_recording: list = []     # cameras Frigate records around the clock
+    config_at = 0.0
     while True:
         try:
             cameras = None
+            recording = None
             frigate_ok = False
             if FRIGATE_API_URL:
                 try:
@@ -1703,11 +1732,12 @@ def _health_ticker(client) -> None:
                         frigate_ok = True
                         cameras = {name: (c or {}).get("camera_fps", 0)
                                    for name, c in (r.json().get("cameras") or {}).items()}
+                        recording, always_recording, config_at = _recording_check(always_recording, config_at)
                 except Exception:  # noqa: BLE001
                     frigate_ok = False
             else:
                 frigate_ok = True   # no LAN API configured: nothing to judge
-            for message in watch.feed(time.time(), frigate_ok, cameras, client.is_connected()):
+            for message in watch.feed(time.time(), frigate_ok, cameras, client.is_connected(), recording):
                 log(f"health: {message['title']} — {message['body']}")
                 _post_smart({"pairing_code": PAIRING_CODE, "title": message["title"], "body": message["body"],
                              "camera": "", "review_id": "", "kind": "system_health",

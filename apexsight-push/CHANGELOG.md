@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.43.3
+
+- **"Live but not recording" is now a health alert.** For every camera Frigate records around the clock,
+  the watchdog checks each minute that something was saved in the last 5 minutes. Ten minutes with a
+  live picture and nothing saved pushes "⚠️ <camera> isn't recording"; it says when saving resumes.
+  (2026-12-02: Ryleigh's room saved nothing for 26 minutes after a Frigate restart, with no error.)
+
 ## 1.43.2
 
 - **A visit card with no token still comes down.** When a card is due to end and the phone never sent
