@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.44.1
+
+- **The alert shows the person at the door, not whoever opened the review.** A Frigate review lists
+  every object on the camera while it was open. At 13:55 on 2026-12-06 the doorbell review began
+  with the Amazon driver on the far sidewalk (no zone) and became an alert when he reached the porch;
+  the push's picture, and the description follow-up's GIF and sentence, came from the far-sidewalk
+  track ("someone across the street", labelled Front Door). The bridge now remembers each object's
+  zones from `frigate/events` and takes the alert's picture and description only from objects in
+  the review's zones (cameras without zones, or zones not yet known, behave as before).
+- **A description arriving after the final push no longer undoes it.** If the final already carried
+  Frigate's review story it is skipped; otherwise it keeps the final's review-window GIF instead of
+  swapping the alert-time clip back in.
+- New test: `tests/test_alert_subject.py` (the 13:55 review, replayed).
+
 ## 1.44.0
 
 - **"Baby monitor has no sound" is a health alert.** The Owlet bridge now reports its own health

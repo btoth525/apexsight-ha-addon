@@ -143,6 +143,19 @@ _pending: dict[str, dict] = {}
 _described: dict[str, float] = {}
 _PENDING_TTL = 900
 
+# tracked-object id -> (zones it has been in, last seen), from frigate/events. A review lists every
+# object on the camera while it was open, not just the one that made it an ALERT: at 13:55 on
+# 2026-12-06 the doorbell review began with the Amazon driver on the far sidewalk (no zone, a plain
+# detection) and only became an alert 44 s later when he reached the porch. The push's picture and
+# its description were taken from the far-sidewalk track — "someone across the street" labelled
+# Front Door. Knowing each object's zones lets the push use the one that is actually at the door.
+_event_zones: dict[str, tuple[set, float]] = {}
+_EVENT_ZONES_TTL = 3600
+# review id -> what the last confirmed push for it carried ({"snapshot_url", "thumbnail_url",
+# "story"}), so the description follow-up never swaps an older picture back in, and never replaces
+# the final push's Frigate review story with a single object's sentence.
+_review_media: dict[str, dict] = {}
+
 
 def _concise(desc: str, limit: int = 180) -> str:
     """Trim a verbose GenAI paragraph to a notification-friendly first sentence."""
@@ -162,6 +175,45 @@ def _prune_pending() -> None:
         _pending.pop(k, None)
     for k in [k for k, t in list(_described.items()) if now - t > _PENDING_TTL]:
         _described.pop(k, None)
+    for k in [k for k, v in list(_event_zones.items()) if now - v[1] > _EVENT_ZONES_TTL]:
+        _event_zones.pop(k, None)
+    for k in [k for k, v in list(_review_media.items()) if now - v.get("_t", 0) > _NOTIFIED_TTL]:
+        _review_media.pop(k, None)
+
+
+def _note_event_zones(after: dict) -> None:
+    """Remember which zones a tracked object has been in (frigate/events `entered_zones` +
+    `current_zones`). Union over the track's life: an object that reached the porch and walked
+    back out is still the one that made the alert."""
+    eid = after.get("id") if isinstance(after, dict) else None
+    if not eid:
+        return
+    zones = {str(z) for z in (after.get("entered_zones") or []) + (after.get("current_zones") or []) if z}
+    old = _event_zones.get(eid)
+    _event_zones[eid] = ((old[0] if old else set()) | zones, time.time())
+
+
+def _alert_detections(data: dict) -> list:
+    """The review's detections that belong to the ALERT: those seen in one of the review's zones.
+
+    Falls back gracefully — never to an empty list when there are detections:
+      * no review zones (a camera without zones)       → every detection, as before;
+      * some detection known to be in a review zone     → just those;
+      * none known yet, some not seen on frigate/events → the unknown ones (the zone update for the
+        object that escalated the review can trail the review message by a frame) rather than the
+        ones known to be outside every zone;
+      * otherwise                                      → every detection, as before."""
+    dets = list(data.get("detections", []) or [])
+    review_zones = {str(z) for z in (data.get("zones", []) or []) if z}
+    if not dets or not review_zones:
+        return dets
+    inside = [d for d in dets if d in _event_zones and _event_zones[d][0] & review_zones]
+    if inside:
+        return inside
+    unknown = [d for d in dets if d not in _event_zones]
+    if unknown and len(unknown) < len(dets):
+        return unknown
+    return dets
 
 
 def log(*a):
@@ -680,13 +732,16 @@ def _epoch(eid: str) -> float:
         return float("inf")
 
 
-def _primary_detection(data: dict) -> str | None:
+def _primary_detection(data: dict, candidates: list | None = None) -> str | None:
     """The detection whose moment matches the review's canonical thumbnail (`thumb_time`).
     Frigate re-links long-lived parked tracks into fresh reviews, so `detections[0]` (raw MQTT
     order) is frequently the WRONG moment — the "wrong snapshot on the notification" bug. Mirror
     of the iOS app's FrigateClient.primaryDetectionID: the latest detection starting at/just
-    before thumb_time; nearest, then earliest, as fallbacks."""
-    dets = data.get("detections", []) or []
+    before thumb_time; nearest, then earliest, as fallbacks.
+
+    `candidates` narrows the choice (see `_alert_detections`): the alert's picture must come from
+    an object that is in the alert's zone, not one on the far sidewalk that opened the review."""
+    dets = (candidates if candidates else data.get("detections", [])) or []
     if not dets:
         return None
     tt = data.get("thumb_time")
@@ -972,7 +1027,8 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
     sublabels = [s for s in (data.get("sub_labels", []) or []) if s]
     zones = data.get("zones", []) or []
     detections = data.get("detections", []) or []
-    det = _primary_detection(data)   # the detection at the review's thumbnail moment
+    alert_dets = _alert_detections(data)
+    det = _primary_detection(data, alert_dets)   # in-zone detection at the review's thumbnail moment
 
     obj = objects[0] if objects else "motion"
     emoji = LABEL_EMOJI.get(obj, "\U0001f4f9")
@@ -1122,7 +1178,9 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
                 "zones": zones,
                 "_t": time.time(),
             }
-            for _d in detections:
+            # Only the alert's own objects: a description of the walker on the far sidewalk is not
+            # what this alert is about (2026-12-06 13:55, see _alert_detections).
+            for _d in alert_dets or detections:
                 _pending[_d] = record
     return payload
 
@@ -1224,6 +1282,12 @@ def _forward_stages(after: dict, stages, review_id, now: float) -> None:
             ok = _post_to_relay(payload, stage)
             if ok and review_id:
                 _notified.setdefault(review_id, {})[stage] = now
+                _review_media[review_id] = {
+                    "snapshot_url": payload.get("snapshot_url", ""),
+                    "thumbnail_url": payload.get("thumbnail_url", ""),
+                    "story": bool(payload.get("ai_title")) or _review_media.get(review_id, {}).get("story", False),
+                    "_t": time.time(),
+                }
             elif stage == "alert" and "final" in stages:
                 # The instant alert didn't confirm — don't also send the silent GIF-swap "final"
                 # for an alert the phone may never have received. Leave both unstamped so a
@@ -1528,6 +1592,18 @@ def _forward_description(payload: dict, review_id: str) -> None:
     deadline = time.time() + _DESC_WAIT_FOR_ALERT_S
     while "alert" not in _notified.get(review_id, {}) and time.time() < deadline:
         time.sleep(0.5)
+    last = _review_media.get(review_id) or {}
+    if last.get("story"):
+        # The final push already replaced the alert with Frigate's story of the whole review; one
+        # object's sentence arriving after it would overwrite that with less (and older media).
+        log(f"review {review_id}: description skipped, the final push already told the story")
+        return
+    # If the final went out first, keep ITS review-window GIF on screen rather than swapping the
+    # record's (older, single-object) one back in.
+    if "final" in _notified.get(review_id, {}):
+        for key in ("snapshot_url", "thumbnail_url"):
+            if last.get(key):
+                payload[key] = last[key]
     _post_to_relay(payload, "description")
 
 
@@ -1609,6 +1685,7 @@ def _on_message(client, userdata, msg):
     # The events topic feeds the daily-recap tally and the smart alerts (memory only here — every
     # Frigate read and relay POST they need happens on the smart-alert worker thread).
     if msg.topic == EVENTS_TOPIC:
+        _note_event_zones(after)
         _record_event(after)
         try:
             _smart().on_event(event.get("type", ""), after)
