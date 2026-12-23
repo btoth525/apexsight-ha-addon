@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.44.2
+
+- **An alert's picture is never from before the alert.** At 18:17 on 2026-12-22, after dark, a push
+  showed a daylight picture of the Amazon van from 16:50. The alert was tied to an 88-minute-old track,
+  and an event's snapshot is the best frame of the track's whole life. When the alert's object has been
+  followed since well before the review and its picture is older than the review, the push now shows the
+  camera's current frame, then the review's own GIF; it names no detection, so the long-press panel and
+  the AI description can't bring the old one back. A newly seen object behaves as before, with no extra read.
+- **Same rule for "arrived / left" and lingering alerts.** A truck parked since daylight that leaves at
+  night shows the moment it left. (The wrong "Amazon" name itself is fixed in Frigate's review rule.)
+- New test: `tests/test_picture_time.py` (the 18:17 alert, replayed).
+
 ## 1.44.1
 
 - **The alert shows the person at the door, not whoever opened the review.** A Frigate review lists

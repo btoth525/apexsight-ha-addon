@@ -897,6 +897,25 @@ def _pinned_frame_time(sft: float | None, camera: str, start: float, end: float)
         return None
 
 
+# A track this much older than its review may carry a picture from another time of day.
+_OLD_TRACK_S = 30.0
+
+
+def _is_old_track(det: str | None, start) -> bool:
+    """Whether this tracked object was already being followed well before the review began."""
+    return bool(det and start) and _epoch(det) < float(start) - _OLD_TRACK_S
+
+
+def _picture_predates(sft: float | None, start) -> bool:
+    """True when an OLD track's own picture was taken before this review: `/api/events/{id}/snapshot.jpg`
+    is the best frame of the track's whole LIFE, and Frigate re-links long-lived tracks into new
+    reviews. 2026-12-22 18:17: a track 88 minutes old put a 16:50 daylight picture on a night alert.
+
+    `sft` is `_event_frame_time`'s answer. An unreadable event counts as out of date, because the
+    camera's current frame is never wrong about WHEN."""
+    return sft is None or sft < float(start) - _OLD_TRACK_S
+
+
 def _story_summary(story: dict) -> str:
     """The best COMPLETE sentence from a review's GenAI metadata.
 
@@ -1067,7 +1086,14 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
     plate = data.get("recognized_license_plate") or ""
     if plate:
         payload["recognized_license_plate"] = plate
-    if det:
+    # An old track whose picture was taken before this alert: name no detection, so neither the relay's
+    # renderer nor the phone's panel builds a picture from it, and show the camera as it is now.
+    # Only an old track costs this read; a new object's picture can't predate it, and nothing may hold
+    # up a first alert.
+    old_track = _is_old_track(det, after.get("start_time"))
+    old_sft = _event_frame_time(det) if old_track else None
+    stale = old_track and _picture_predates(old_sft, after.get("start_time"))
+    if det and not stale:
         payload["detection_id"] = det
     # Rich media, two-stage (matches the SgtBatten blueprint feel):
     #   • instant alert  → a tight CROPPED snapshot (bbox) that reads great on the
@@ -1083,6 +1109,12 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
         cropped = f"{FRIGATE_BASE_URL}/api/events/{det}/snapshot.jpg?bbox=1&crop=1&quality=70"
         gif = f"{FRIGATE_BASE_URL}/api/events/{det}/preview.gif"
         full_snapshot = f"{FRIGATE_BASE_URL}/api/events/{det}/snapshot.jpg"
+        if stale:
+            # `t` only makes the address this alert's own: the phone caches pictures by exact URL.
+            cropped = full_snapshot = (f"{FRIGATE_BASE_URL}/api/{camera}/latest.jpg?height=720&quality=70"
+                                       f"&t={int(float(after.get('start_time') or 0))}")
+            gif = cropped
+            log(f"review {review_id}: {det} is an old track with an older picture, using the camera's own frame")
         if final:
             # The follow-up push REPLACES the instant one (shared collapse id), so whatever it
             # carries is the image the user is left looking at. Pin both to the review's own
@@ -1139,7 +1171,7 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
             if rs and re_:
                 # ONE event fetch feeds both the GIF window and the still, so this costs the same
                 # as before despite doing more with the answer.
-                sft = _event_frame_time(det)
+                sft = old_sft if old_track else _event_frame_time(det)
                 best = _gif_centre(sft, data.get("thumb_time"), rs, re_)
                 gs, ge = _gif_window(best, rs, re_)
                 payload["snapshot_url"] = (
@@ -1152,7 +1184,9 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
                 pinned = _pinned_frame_time(sft, camera, rs, re_)
                 payload["thumbnail_url"] = (
                     f"{FRIGATE_BASE_URL}/api/{camera}/recordings/{pinned}/snapshot.jpg?height=720"
-                    if pinned else cropped
+                    # By the final push "now" is after the event, so an old track with no recorded
+                    # frame falls back to the review's own GIF, never to the current view.
+                    if pinned else (payload["snapshot_url"] if stale else cropped)
                 )
             else:
                 payload["snapshot_url"] = gif
@@ -1180,8 +1214,10 @@ def _build_alert(after: dict, final: bool = False) -> dict | None:
             }
             # Only the alert's own objects: a description of the walker on the far sidewalk is not
             # what this alert is about (2026-12-06 13:55, see _alert_detections).
+            # Nor is a description of a track from long before it: that tells an older story.
             for _d in alert_dets or detections:
-                _pending[_d] = record
+                if not _is_old_track(_d, after.get("start_time")):
+                    _pending[_d] = record
     return payload
 
 

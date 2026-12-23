@@ -76,6 +76,8 @@ _CROSS_CAM_S = 90
 _SPOT_IOU = 0.3
 # A plateless track must sit this squarely on a home vehicle's spot, parked, to be taken for it.
 _SPOT_PARKED_IOU = 0.5
+# A tracked object's own picture may be this much older than what the alert is about.
+_OLD_PICTURE_S = 60.0
 # A carrier seen within this window lowers the arming dwell for a package (a delivery just happened).
 _CARRIER_WINDOW_S = 15 * 60
 _CARRIER_DWELL_S = 10.0
@@ -799,19 +801,44 @@ class SmartAlerts:
             # A track we already announced leaving (then saw parked again) says it only once.
             self._set_status(name, v, "away", p["at"], track, push=p["track"] != v.get("depart_track"))
 
+    def _pictures(self, camera: str, eid: str, since: float, at: float) -> tuple:
+        """(cropped, full) picture URLs for one tracked object, never from before `since`.
+
+        An event's snapshot is the best frame of the track's whole life. A truck that sat in the
+        driveway all afternoon and leaves at night would be shown in daylight. When its picture is
+        older than `since`, use the recorded frame at `at`, else the camera's current frame."""
+        if not self.public:
+            return "", ""
+        event = f"{self.public}/api/events/{eid}/snapshot.jpg"
+        own = f"{event}?bbox=1&crop=1&quality=70", event
+        try:
+            started = float(str(eid).split("-")[0])
+        except ValueError:
+            return own
+        if started >= since - _OLD_PICTURE_S:
+            return own
+        ev = self._fj(f"/api/events/{eid}")
+        taken = ((ev.get("data") or {}).get("snapshot_frame_time") if isinstance(ev, dict) else None)
+        if taken and float(taken) >= since - _OLD_PICTURE_S:
+            return own
+        path = f"/api/{camera}/recordings/{at}/snapshot.jpg?height=720"
+        frame = self._fb(path)
+        if not frame or frame[:2] != b"\xff\xd8":
+            path = f"/api/{camera}/latest.jpg?height=720&quality=70&t={int(at)}"
+        return f"{self.public}{path}", f"{self.public}{path}"
+
     def _send_vehicle(self, f: dict) -> None:
         name = f["name"]
         nice = display_name(name)
         verb = "arrived home" if f["status"] == "home" else "left"
         camera, eid = f["camera"], f["event_id"]
         review_id = self._review_for(eid)
+        cropped, full = self._pictures(camera, eid, float(f["at"]), float(f["at"]))
         payload = self._payload(
             kind=LABEL_VEHICLE, title=f"{vehicle_emoji(name)} {nice} {verb}",
             body=f"{clock_text(f['at'])} · {titleize(camera)}", camera=camera, event_id=eid,
             review_id=review_id, time_sensitive=False,
-            snapshot_url=(f"{self.public}/api/events/{eid}/snapshot.jpg?bbox=1&crop=1&quality=70"
-                          if self.public else ""),
-            thumbnail_url=f"{self.public}/api/events/{eid}/snapshot.jpg" if self.public else "",
+            snapshot_url=cropped, thumbnail_url=full,
             collapse=f"veh-{name}-{int(f['at'])}"[:64], zones=list(self.opts.vehicle_home_zones))
         payload["vehicle"] = name
         payload["vehicle_status"] = f["status"]
@@ -921,12 +948,11 @@ class SmartAlerts:
         title = f"{emoji} {who} been {place} for {minutes_text(now - since)}"
         body = f"{titleize(o.camera)} · since {clock_text(since)} · still there"
         review_id = self._review_for(o.id)
+        cropped, full = self._pictures(o.camera, o.id, since, now)
         payload = self._payload(
             kind=LABEL_LINGER, title=title, body=body, camera=o.camera, event_id=o.id,
             review_id=review_id, time_sensitive=True,
-            snapshot_url=(f"{self.public}/api/events/{o.id}/snapshot.jpg?bbox=1&crop=1&quality=70"
-                          if self.public else ""),
-            thumbnail_url=f"{self.public}/api/events/{o.id}/snapshot.jpg" if self.public else "",
+            snapshot_url=cropped, thumbnail_url=full,
             collapse=f"linger-{o.id}"[:64], zones=list(o.current))
         payload["labels"].append(o.label)
         self.log(f"[smart] linger: {title!r}")
